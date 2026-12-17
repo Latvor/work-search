@@ -1,0 +1,19 @@
+{
+  "roots": [
+    {
+      "id": "documents",
+      "path": "<absolute path of a corpus root>"
+    },
+    {
+      "id": "handoff",
+      "path": "<absolute path of a second corpus root>"
+    }
+  ],
+  "python": "<absolute path of python.exe>",
+  "runtime": "<absolute path of the ledger runtime directory>",
+  "lineup": "<absolute path of the scheduler launcher>",
+  "metrics": "<absolute path of the metrics tool>",
+  "exclude_paths": [],
+  "retained_text_bytes": 67108864,
+  "process_memory_bytes": 536870912
+}
