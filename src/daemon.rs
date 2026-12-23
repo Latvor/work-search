@@ -50,6 +50,10 @@ struct Job {
 enum Worker {
     Gate(String, String),
     Start(Job),
+    ChunkStart(Vec<PathBuf>),
+    ChunkEnd(Option<FailureClass>),
+    Refused(PathBuf),
+    Uncovered,
     Event(String, u64, Event),
     PartialLogical(String, u64),
     Usage(String, child_io::Usage),
@@ -215,6 +219,29 @@ fn read_chunk_stream<R: std::io::BufRead>(
 
 // Every metadata page and body chunk gets a fresh metrics gate and lineup ticket.
 fn run_chunk(
+    c: &Config,
+    job: &Job,
+    cursor: Option<Vec<InventoryCursor>>,
+    tx: &SyncSender<Worker>,
+    stop: &Arc<AtomicBool>,
+) -> Result<ChunkResult> {
+    if job.reconcile {
+        return collect_chunk(c, job, cursor, tx, stop);
+    }
+    let inputs = match &cursor {
+        Some(page) => page.iter().map(|item| item.path.clone()).collect(),
+        None => job.paths.clone(),
+    };
+    if !send(tx, Worker::ChunkStart(inputs), stop) {
+        return Err("stopped".into());
+    }
+    let result = collect_chunk(c, job, cursor, tx, stop);
+    let exit = result.as_ref().err().map(|e| gap_class(&e.to_string()));
+    send(tx, Worker::ChunkEnd(exit), stop);
+    result
+}
+
+fn collect_chunk(
     c: &Config,
     job: &Job,
     cursor: Option<Vec<InventoryCursor>>,
@@ -552,6 +579,9 @@ fn run_worker(c: Config, rx: mpsc::Receiver<Job>, tx: SyncSender<Worker>, stop: 
                 let (cursors, refused_cursors) =
                     take_bounded_cursors(&mut directories, &mut visited, wire::STDIN_FRAME_CAP);
                 for refused_path in refused_cursors {
+                    if !job.reconcile {
+                        send(&tx, Worker::Refused(refused_path.clone()), &stop);
+                    }
                     complete = false;
                     send(
                         &tx,
@@ -571,6 +601,7 @@ fn run_worker(c: Config, rx: mpsc::Receiver<Job>, tx: SyncSender<Worker>, stop: 
                 }
                 pages += cursors.len();
                 if pages > 2_000_000 {
+                    send(&tx, Worker::Uncovered, &stop);
                     return Err("inventory page count bound".into());
                 }
                 let (page_complete, f, d, _) = run_chunk(
@@ -582,7 +613,14 @@ fn run_worker(c: Config, rx: mpsc::Receiver<Job>, tx: SyncSender<Worker>, stop: 
                     Some(cursors),
                     &tx,
                     &stop,
-                )?;
+                )
+                .inspect_err(|_| {
+                    // An aborted inventory also drops the earlier file list and
+                    // any remaining cursors. They have no body outcome.
+                    if !job.reconcile && (!files.is_empty() || !directories.is_empty()) {
+                        send(&tx, Worker::Uncovered, &stop);
+                    }
+                })?;
                 complete &= page_complete;
                 metadata_bytes += f
                     .iter()
@@ -592,6 +630,7 @@ fn run_worker(c: Config, rx: mpsc::Receiver<Job>, tx: SyncSender<Worker>, stop: 
                     || metadata_bytes > 128 * MIB as usize
                     || directories.len() + d.len() > MAX_RECORDS
                 {
+                    send(&tx, Worker::Uncovered, &stop);
                     return Err("inventory RAM/count bound".into());
                 }
                 files.extend(f);
@@ -599,6 +638,9 @@ fn run_worker(c: Config, rx: mpsc::Receiver<Job>, tx: SyncSender<Worker>, stop: 
             }
             let (chunks, refused_paths) = body_chunks_bounded(files, wire::STDIN_FRAME_CAP);
             for refused_path in refused_paths {
+                if !job.reconcile {
+                    send(&tx, Worker::Refused(refused_path.clone()), &stop);
+                }
                 complete = false;
                 send(
                     &tx,
@@ -1604,13 +1646,277 @@ fn is_transient_gap(reason: &str) -> bool {
         || lower.contains("timeout")
 }
 
+const MAX_PENDING: usize = 4096;
+
+#[derive(Clone, Copy)]
+enum Schedule {
+    Changed,
+    FollowUp,
+    Retry { due: Instant, attempts: u32 },
+}
+
+// Keep the original authorized path for dispatch. The key only removes the
+// transport spelling differences between inventory and collector frames.
+#[derive(Default)]
+struct Pending {
+    paths: HashMap<String, (PathBuf, Schedule)>,
+}
+
+impl Pending {
+    fn changed(&mut self, path: PathBuf) {
+        let long = long_spelling(&path);
+        self.paths.remove(&path_spelling::cli_path(&path));
+        self.paths
+            .insert(path_spelling::cli_path(&long), (path, Schedule::Changed));
+    }
+
+    // Derived work (e.g. an alias rescan) must not reset a pending timer.
+    fn follow_up(&mut self, path: PathBuf, status: &mut RootStatus) {
+        let key = path_spelling::cli_path(&path);
+        if self.paths.len() < MAX_PENDING {
+            self.paths.entry(key).or_insert((path, Schedule::FollowUp));
+        } else if !self.paths.contains_key(&key) {
+            status.coverage_debt = true;
+        }
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        self.paths
+            .values()
+            .any(|(_, wait)| !matches!(wait, Schedule::Retry { due, .. } if *due > now))
+    }
+
+    fn take_ready(&mut self, now: Instant, pass: &mut ScopedPass) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        self.paths.retain(|key, (path, wait)| {
+            if let Schedule::Retry { due, attempts } = wait {
+                if *due > now {
+                    return true;
+                }
+                pass.attempts.insert(key.clone(), *attempts);
+            }
+            paths.push(std::mem::take(path));
+            false
+        });
+        paths
+    }
+}
+
+#[derive(Default)]
+struct ChunkScope {
+    // Only paths actually sent to this ticket can become new read targets.
+    inputs: HashMap<String, PathBuf>,
+    typed: Option<FailureClass>,
+    gap: bool,
+    active: bool,
+    ambiguous: bool,
+}
+
+#[derive(Default)]
+struct ScopedPass {
+    attempts: HashMap<String, u32>,
+    chunk: ChunkScope,
+    failed: std::collections::BTreeMap<String, (PathBuf, FailureClass)>,
+    bytes: usize,
+    unresolved: bool,
+}
+
+fn gap_class(reason: &str) -> FailureClass {
+    if is_transient_gap(reason) {
+        FailureClass::Transient
+    } else {
+        FailureClass::Permanent
+    }
+}
+
+impl ScopedPass {
+    fn begin_chunk(&mut self, paths: Vec<PathBuf>) {
+        self.chunk = ChunkScope {
+            active: true,
+            inputs: paths
+                .into_iter()
+                .map(|p| (path_spelling::cli_path(&p), p))
+                .collect(),
+            ..Default::default()
+        };
+    }
+
+    fn fail(&mut self, path: PathBuf, class: FailureClass) {
+        let key = path_spelling::cli_path(&path);
+        if let Some((_, current)) = self.failed.get_mut(&key) {
+            *current = FailureClass::strongest(Some(*current), class);
+            return;
+        }
+        let cost = key.len() + path.as_os_str().len();
+        if self.failed.len() >= MAX_PENDING || self.bytes + cost > MAX_PARKED_BYTES {
+            self.unresolved = true;
+            return;
+        }
+        self.bytes += cost;
+        self.failed.insert(key, (path, class));
+    }
+
+    fn observe(&mut self, event: &Event) {
+        match event {
+            Event::Gap { path, reason } => {
+                if HardlinkAliasTracker::parse_alias_winner(reason).is_some() {
+                    self.chunk.inputs.remove(path);
+                    return;
+                }
+                if let Some(input) = self.chunk.inputs.get(path) {
+                    self.chunk.gap = true;
+                    self.fail(input.clone(), gap_class(reason));
+                } else if self.chunk.active {
+                    // An inventory diagnostic can name a child which was never
+                    // submitted. Neither trust that spelling nor retry its parent.
+                    self.unresolved = true;
+                    self.chunk.ambiguous = true;
+                }
+            }
+            Event::Failed { class, .. } => {
+                self.chunk.typed = Some(FailureClass::strongest(self.chunk.typed, *class));
+            }
+            Event::DeletePath { path } => {
+                self.chunk.inputs.remove(path);
+            }
+            Event::Upsert { record } => {
+                if let Locator::Document { path, .. } = &record.locator {
+                    self.chunk.inputs.remove(path);
+                }
+            }
+            Event::LedgerVisible { instance, .. } => {
+                self.chunk.inputs.remove(instance);
+            }
+            Event::Done { complete, .. } => {
+                if !complete && !self.chunk.gap && self.chunk.typed.is_none() {
+                    self.unresolved = true;
+                }
+                self.chunk.gap = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn end_chunk(&mut self, exit: Option<FailureClass>) {
+        let chunk = std::mem::take(&mut self.chunk);
+        // Failed is the collector's typed cause. A generic nonzero exit
+        // accompanying that frame is not an independent permanent failure.
+        if let Some(class) = chunk.typed.or(exit) {
+            if chunk.ambiguous {
+                return;
+            }
+            if chunk.inputs.is_empty() {
+                self.unresolved = true;
+            }
+            for (key, path) in chunk.inputs {
+                if !self.failed.contains_key(&key) || chunk.typed == Some(FailureClass::Permanent) {
+                    self.fail(path, class);
+                }
+            }
+        }
+    }
+
+    fn finish(
+        self,
+        j: &Job,
+        s: &mut RootStatus,
+        pending: &mut Pending,
+        deleted: &HashSet<String>,
+        job_ok: bool,
+        repair_pending: bool,
+        stopped: bool,
+        now: Instant,
+    ) {
+        if job_ok {
+            s.generation += 1;
+            s.last_success_ms = now_ms();
+            if !j.reconcile {
+                for p in &j.paths {
+                    unpark_spellings(s, p);
+                }
+            }
+        } else if !stopped {
+            if j.reconcile || j.full || repair_pending || self.unresolved || self.failed.is_empty()
+            {
+                s.coverage_debt = true;
+            }
+            if !j.reconcile && !j.full && !repair_pending {
+                for (key, (path, class)) in &self.failed {
+                    if pending
+                        .paths
+                        .get(key)
+                        .is_some_and(|(_, schedule)| matches!(schedule, Schedule::FollowUp))
+                    {
+                        pending.paths.remove(key);
+                    }
+                    if deleted.contains(&path_spelling::normalized(path)) {
+                        continue;
+                    }
+                    let attempts = self.attempts.get(key).copied().unwrap_or_default();
+                    match end_disposition(false, false, Some(*class), attempts) {
+                        EndDisposition::Requeue {
+                            delay,
+                            counts_attempt,
+                        } => {
+                            // A newer notification already owns the next attempt.
+                            // It supersedes a timer, but only recovery clears a parked path.
+                            if matches!(pending.paths.get(key), Some((_, Schedule::Changed))) {
+                                continue;
+                            }
+                            // A retry of a directory would also replay its failed children.
+                            // Keep their individual dispositions and retain the missing coverage.
+                            let prefix = format!("{}/", key.trim_end_matches('/'));
+                            let parked_prefix = prefix.to_lowercase();
+                            if pending.paths.len() >= MAX_PENDING
+                                || self
+                                    .failed
+                                    .range(prefix.clone()..)
+                                    .next()
+                                    .is_some_and(|(k, _)| k.starts_with(&prefix))
+                                || s.parked_paths
+                                    .range(parked_prefix.clone()..)
+                                    .next()
+                                    .is_some_and(|(k, _)| k.starts_with(&parked_prefix))
+                            {
+                                s.coverage_debt = true;
+                                continue;
+                            }
+                            let retry = Schedule::Retry {
+                                due: now + delay,
+                                attempts: attempts + u32::from(counts_attempt),
+                            };
+                            pending.paths.insert(key.clone(), (path.clone(), retry));
+                        }
+                        EndDisposition::Park => {
+                            park_failed_paths(s, std::slice::from_ref(path), deleted)
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+        s.queued = !pending.paths.is_empty() || repair_pending;
+        s.stale = !job_ok
+            || s.queued
+            || !s.gaps.is_empty()
+            || s.has_parked()
+            || s.coverage_debt
+            || !s.watching;
+        s.gate = if s.stale {
+            "stale: inspect gaps/queued"
+        } else {
+            "idle; gate checked before next source read"
+        }
+        .into();
+    }
+}
+
 fn select_next_root(
     roots: &[Root],
     next_idx: &mut usize,
     initial: &HashSet<String>,
     reconcile: &HashSet<String>,
-    pending: &HashMap<String, HashSet<PathBuf>>,
-    retry_after: &HashMap<String, (Instant, u32)>,
+    pending: &HashMap<String, Pending>,
     now: Instant,
 ) -> Option<String> {
     if roots.is_empty() {
@@ -1629,12 +1935,7 @@ fn select_next_root(
     };
     let chosen = pick(*next_idx, &|id| initial.contains(id))
         .or_else(|| pick(*next_idx, &|id| reconcile.contains(id)))
-        .or_else(|| {
-            pick(*next_idx, &|id| {
-                pending.get(id).is_some_and(|p| !p.is_empty())
-                    && retry_after.get(id).is_none_or(|(at, _)| *at <= now)
-            })
-        });
+        .or_else(|| pick(*next_idx, &|id| pending.get(id).is_some_and(|p| p.ready(now))));
     if let Some((idx, id)) = chosen {
         *next_idx = (idx + 1) % n;
         Some(id)
@@ -1806,8 +2107,8 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
     let mut epochs: HashMap<String, u64> = c.roots.iter().map(|r| (r.id.clone(), 0)).collect();
     let mut known_instances = KnownInstances::default();
     let mut hardlink_aliases = HardlinkAliasTracker::default();
-    let mut pending: HashMap<String, HashSet<PathBuf>> = HashMap::new();
-    let mut retry_after: HashMap<String, (Instant, u32)> = HashMap::new();
+    let mut pending: HashMap<String, Pending> = HashMap::new();
+    let mut scoped = ScopedPass::default();
     let mut reconcile = HashSet::new();
     let mut initial: HashSet<String> = c.roots.iter().map(|r| r.id.clone()).collect();
     let mut next_root_idx: usize = 0;
@@ -1839,7 +2140,6 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                 if watch.lost.swap(false, Ordering::Relaxed) {
                     mark_change(statuses.get_mut(root).unwrap(), true);
                     *epochs.get_mut(root).unwrap() += 1;
-                    retry_after.remove(root);
                     if revoke_ledgers(&mut engine, root) {
                         dirty = true;
                     }
@@ -1882,7 +2182,6 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                     continue;
                 }
                 mark_change(statuses.get_mut(&root).unwrap(), overflow);
-                retry_after.remove(&root);
                 let revoke = overflow
                     || paths
                         .iter()
@@ -1896,34 +2195,45 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             )
                         });
                 let set = pending.entry(root.clone()).or_default();
+                let s = statuses.get_mut(&root).unwrap();
+                let mut lost = overflow;
                 if revoke {
                     *epochs.get_mut(&root).unwrap() += 1;
                     if revoke_ledgers(&mut engine, &root) {
                         dirty = true;
                     }
-                    // Revalidate known instances through scoped tickets, not a
-                    // whole-root walk for every ledger/directory notification.
+                    // Revalidation does not renew the retry budget of a known instance.
                     if let Some(known) = known_instances.get(&root) {
-                        set.extend(known.iter().cloned());
-                    }
-                }
-                if let Some(s) = statuses.get_mut(&root) {
-                    if overflow {
-                        s.clear_parked();
-                    } else {
-                        for p in &paths {
-                            unpark_spellings(s, p);
+                        for path in known {
+                            let key = path_spelling::cli_path(path);
+                            if !set.paths.contains_key(&key)
+                                && !s.parked_paths.contains_key(&path_spelling::normalized(path))
+                            {
+                                if set.paths.len() == MAX_PENDING {
+                                    lost = true;
+                                    break;
+                                }
+                                set.paths.insert(key, (path.clone(), Schedule::FollowUp));
+                            }
                         }
                     }
                 }
-                if overflow || set.len() + paths.len() > 4096 {
-                    set.clear();
+                if lost || set.paths.len() + paths.len() > MAX_PENDING {
+                    set.paths.clear();
+                    s.coverage_debt = true;
                     reconcile.insert(root);
                 } else {
-                    set.extend(paths);
+                    for path in paths {
+                        set.changed(path);
+                    }
                 }
             }
             while let Ok(message) = worker_rx.try_recv() {
+                if let Worker::Event(_, _, event) = &message {
+                    if in_flight.as_ref().is_some_and(|j| !j.reconcile) {
+                        scoped.observe(event);
+                    }
+                }
                 match message {
                     Worker::Gate(root, gate) => statuses.get_mut(&root).unwrap().gate = gate,
                     Worker::Start(j) => {
@@ -1946,10 +2256,13 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                         if j.reconcile {
                             metadata_prior =
                                 std::mem::take(&mut statuses.get_mut(&j.root).unwrap().metadata_only);
-                            statuses.get_mut(&j.root).unwrap().clear_parked();
                             hardlink_aliases.clear_root(&j.root);
                         }
                     }
+                    Worker::ChunkStart(paths) => scoped.begin_chunk(paths),
+                    Worker::ChunkEnd(exit) => scoped.end_chunk(exit),
+                    Worker::Uncovered => scoped.unresolved = true,
+                    Worker::Refused(path) => scoped.fail(path, FailureClass::Permanent),
                     Worker::Event(root, epoch, e) => match e {
                         Event::Upsert { record } => {
                             if record.kind == "ledger" && !record.instance.is_empty() {
@@ -1962,7 +2275,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                                     continue;
                                 }
                                 if epoch != epochs[&root] {
-                                    pending.entry(root.clone()).or_default().insert(path);
+                                    pending.entry(root.clone()).or_default().follow_up(
+                                        path,
+                                        statuses.get_mut(&root).unwrap(),
+                                    );
                                     statuses.get_mut(&root).unwrap().queued = true;
                                 }
                             }
@@ -1996,7 +2312,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             dirty = true;
                             for alias in surviving {
                                 if alias.exists() && policy::watch_event(&alias, &c) {
-                                    pending.entry(root.clone()).or_default().insert(alias.clone());
+                                    pending.entry(root.clone()).or_default().follow_up(
+                                        alias.clone(),
+                                        statuses.get_mut(&root).unwrap(),
+                                    );
                                     let s = statuses.get_mut(&root).unwrap();
                                     s.queued = true;
                                     s.stale = true;
@@ -2034,7 +2353,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             // An entry whose absence cannot be confirmed keeps its content
                             // and is rescanned rather than removed.
                             for child in &resolved.unverified {
-                                pending.entry(root.clone()).or_default().insert(child.clone());
+                                pending.entry(root.clone()).or_default().follow_up(
+                                    child.clone(),
+                                    statuses.get_mut(&root).unwrap(),
+                                );
                                 let s = statuses.get_mut(&root).unwrap();
                                 s.queued = true;
                                 s.stale = true;
@@ -2084,7 +2406,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                                 }
                                 for alias in surviving {
                                     if alias.exists() && policy::watch_event(&alias, &c) {
-                                        pending.entry(root.clone()).or_default().insert(alias.clone());
+                                        pending.entry(root.clone()).or_default().follow_up(
+                                            alias.clone(),
+                                            statuses.get_mut(&root).unwrap(),
+                                        );
                                         let s = statuses.get_mut(&root).unwrap();
                                         s.queued = true;
                                         s.stale = true;
@@ -2231,6 +2556,9 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             other_admission_failed,
                             job_failure_class,
                         );
+                        let job_ok = job_ok
+                            && scoped.failed.is_empty()
+                            && !scoped.unresolved;
                         if j.full {
                             full_remaining = full_remaining.saturating_sub(
                                 statuses[&j.root]
@@ -2255,63 +2583,22 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             restore_unrefreshed_metadata(s, std::mem::take(&mut metadata_prior));
                         }
                         metadata_prior.clear();
-                        if job_ok {
-                            s.generation += 1;
-                            retry_after.remove(&j.root);
-                            if j.reconcile {
-                                settle_reconcile_coverage(s, metadata_refused);
-                            } else {
-                                for p in &j.paths {
-                                    unpark_spellings(s, p);
-                                }
-                            }
+                        if job_ok && j.reconcile {
+                            settle_reconcile_coverage(s, metadata_refused);
                         }
-                        s.last_success_ms = if job_ok {
-                            now_ms()
-                        } else {
-                            s.last_success_ms
-                        };
-                        if !stop.load(Ordering::Relaxed) {
-                            let attempts = retry_after.get(&j.root).map_or(0, |(_, n)| *n);
-                            match end_disposition(job_ok, j.reconcile, job_failure_class, attempts) {
-                                EndDisposition::Done => {}
-                                EndDisposition::DoneWithCoverageDebt => {
-                                    s.coverage_debt = true;
-                                    retry_after.remove(&j.root);
-                                }
-                                EndDisposition::Requeue {
-                                    delay,
-                                    counts_attempt,
-                                } => {
-                                    let next_attempt =
-                                        if counts_attempt { attempts + 1 } else { attempts };
-                                    retry_after.insert(
-                                        j.root.clone(),
-                                        (Instant::now() + delay, next_attempt),
-                                    );
-                                    pending.entry(j.root.clone()).or_default().extend(j.paths);
-                                }
-                                EndDisposition::Park => {
-                                    retry_after.remove(&j.root);
-                                    park_failed_paths(s, &j.paths, &deleted_in_job);
-                                }
-                            }
+                        if instance_pass.refused || other_admission_failed {
+                            s.coverage_debt = true;
                         }
-                        let queued = pending.get(&j.root).is_some_and(|p| !p.is_empty())
-                            || reconcile.contains(&j.root);
-                        s.queued = queued;
-                        s.stale = !job_ok
-                            || queued
-                            || !s.gaps.is_empty()
-                            || s.has_parked()
-                            || s.coverage_debt
-                            || !s.watching;
-                        s.gate = if s.stale {
-                            "stale: inspect gaps/queued"
-                        } else {
-                            "idle; gate checked before next source read"
-                        }
-                        .into();
+                        std::mem::take(&mut scoped).finish(
+                            &j,
+                            s,
+                            pending.entry(j.root.clone()).or_default(),
+                            &deleted_in_job,
+                            job_ok,
+                            reconcile.contains(&j.root),
+                            stop.load(Ordering::Relaxed),
+                            Instant::now(),
+                        );
                         in_flight = None;
                     }
                 }
@@ -2322,14 +2609,14 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                 last_publish = Instant::now();
             }
             if in_flight.is_none() {
+                let now = Instant::now();
                 let root = select_next_root(
                     &c.roots,
                     &mut next_root_idx,
                     &initial,
                     &reconcile,
                     &pending,
-                    &retry_after,
-                    Instant::now(),
+                    now,
                 );
                 if let Some(root) = root {
                     let full = initial.remove(&root);
@@ -2338,11 +2625,7 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                         pending.remove(&root);
                         vec![]
                     } else {
-                        pending
-                            .remove(&root)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .collect()
+                        pending.get_mut(&root).unwrap().take_ready(now, &mut scoped)
                     };
                     let j = Job {
                         root: root.clone(),
@@ -2372,7 +2655,7 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             "query"=>handle_query_request(&engine,&request.args,&statuses),
                             "status"=>{let mut value=json!({"roots":statuses,"records":engine.records.len(),"retained_text_bytes":engine.text_bytes,"process_memory_bytes":windows::memory(),"process_memory_guard":c.process_memory_bytes,"freshness_target_ms":5000,"freshness_condition":"conditional target only; elapsed freshness includes all gate/queue/chunk delays; stable admitted <=8MiB; no repair ahead","storage":"memory-only","pid":state.pid});value.as_object_mut().unwrap().extend(health(&c.roots,&statuses).as_object().unwrap().clone());Ok(value)},
                             "stop"=>{stop.store(true,Ordering::Relaxed);Ok(json!({"stopping":true,"pid":state.pid}))},
-                            "reconcile"=>{let root=request.args["root"].as_str().ok_or("root required")?;*epochs.get_mut(root).ok_or("unknown root")?+=1;retry_after.remove(root);if revoke_ledgers(&mut engine,root){dirty=true;}let s=statuses.get_mut(root).ok_or("unknown root")?;mark_change(s,false);reconcile.insert(root.to_owned());Ok(json!({"queued":true,"root":root}))},
+                            "reconcile"=>{let root=request.args["root"].as_str().ok_or("root required")?;*epochs.get_mut(root).ok_or("unknown root")?+=1;if revoke_ledgers(&mut engine,root){dirty=true;}let s=statuses.get_mut(root).ok_or("unknown root")?;mark_change(s,false);reconcile.insert(root.to_owned());Ok(json!({"queued":true,"root":root}))},
                             "ingest"=>{
                                 let event:Event=serde_json::from_value(request.args)?;
                                 match event {
@@ -2427,6 +2710,425 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
     }
     result
 }
+#[cfg(test)]
+mod scoped_retry_tests {
+    use super::*;
+
+    fn job(paths: Vec<PathBuf>) -> Job {
+        Job {
+            root: "r".into(),
+            full: false,
+            reconcile: false,
+            paths,
+            byte_cap: SCOPED_CAP,
+            epoch: 1,
+        }
+    }
+
+    fn gap(path: &Path, reason: &str) -> Event {
+        Event::Gap {
+            path: path_spelling::cli_path(path),
+            reason: reason.into(),
+        }
+    }
+
+    fn failed_chunk(pass: &mut ScopedPass, inputs: &[PathBuf], events: Vec<Event>) {
+        pass.begin_chunk(inputs.to_vec());
+        for event in events {
+            pass.observe(&event);
+        }
+        pass.observe(&Event::Done {
+            root: "r".into(),
+            bytes_read: 0,
+            complete: false,
+        });
+        pass.end_chunk(None);
+    }
+
+    fn finish(
+        pass: ScopedPass,
+        j: &Job,
+        s: &mut RootStatus,
+        q: &mut Pending,
+        ok: bool,
+        now: Instant,
+    ) {
+        pass.finish(j, s, q, &HashSet::new(), ok, false, false, now);
+    }
+
+    const RACE: &str = "rewrite: revision changed; retry required";
+    const CAP: &str = "document byte cap exceeded";
+
+    #[test]
+    fn mixed_chunks_only_retry_the_rewrite_and_preserve_the_parked_sibling() {
+        let big = PathBuf::from("docs/big.md");
+        let race = PathBuf::from("docs/race.md");
+        let ok = PathBuf::from("docs/ok.md");
+        let inputs = vec![big.clone(), race.clone(), ok.clone()];
+        assert_eq!(
+            body_chunks(vec![
+                (big.clone(), 9 * MIB),
+                (race.clone(), 10),
+                (ok.clone(), 10)
+            ])
+            .len(),
+            1
+        );
+        for reason in [
+            CAP,
+            "missing/unresolvable",
+            "ledger not read: no Decide",
+            "explicit exclusion",
+        ] {
+            for reverse in [false, true] {
+                for split in [false, true] {
+                    let now = Instant::now();
+                    let mut s = RootStatus {
+                        watching: true,
+                        ..Default::default()
+                    };
+                    let mut q = Pending::default();
+                    let mut pass = ScopedPass::default();
+                    let mut gaps = [(big.clone(), reason), (race.clone(), RACE)];
+                    if reverse {
+                        gaps.reverse();
+                    }
+                    if split {
+                        for (path, why) in gaps {
+                            failed_chunk(
+                                &mut pass,
+                                std::slice::from_ref(&path),
+                                vec![gap(&path, why)],
+                            );
+                        }
+                        pass.begin_chunk(vec![ok.clone()]);
+                        pass.end_chunk(None);
+                    } else {
+                        failed_chunk(
+                            &mut pass,
+                            &inputs,
+                            gaps.iter().map(|(p, r)| gap(p, r)).collect(),
+                        );
+                    }
+                    pass.observe(&gap(
+                        Path::new("r"),
+                        "one or more chunks incomplete; unseen records retained",
+                    ));
+                    finish(pass, &job(inputs.clone()), &mut s, &mut q, false, now);
+                    assert_eq!(s.parked, ["docs/big.md"]);
+                    assert!(s.queued && s.stale && !s.coverage_debt);
+                    assert_eq!(s.generation, 0);
+                    let mut retry = ScopedPass::default();
+                    assert!(!q.ready(now + Duration::from_millis(249)));
+                    let paths = q.take_ready(now + Duration::from_millis(250), &mut retry);
+                    assert_eq!(paths, [race.clone()]);
+                    assert_eq!(s.parked_total, 1);
+                    assert!(q.paths.is_empty());
+                    finish(retry, &job(paths), &mut s, &mut q, true, now);
+                    assert_eq!(s.generation, 1);
+                    assert!(s.stale && !s.queued && !s.coverage_debt);
+                    assert_eq!(s.parked, ["docs/big.md"]);
+                    q.changed(big.clone());
+                    let mut recovery = ScopedPass::default();
+                    let paths = q.take_ready(now, &mut recovery);
+                    finish(recovery, &job(paths), &mut s, &mut q, true, now);
+                    assert!(!s.has_parked() && !s.stale);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_work_does_not_advance_or_renew_a_retry() {
+        let path = PathBuf::from("docs/a.md");
+        let other = PathBuf::from("docs/b.md");
+        let mut s = RootStatus {
+            watching: true,
+            ..Default::default()
+        };
+        let mut q = Pending::default();
+        let mut now = Instant::now();
+        q.changed(path.clone());
+        for attempt in 0..=3 {
+            let mut pass = ScopedPass::default();
+            let paths = q.take_ready(now, &mut pass);
+            assert_eq!(paths, [path.clone()]);
+            failed_chunk(&mut pass, &paths, vec![gap(&path, RACE)]);
+            if attempt == 1 {
+                q.changed(other.clone());
+            }
+            q.follow_up(path.clone(), &mut s);
+            finish(pass, &job(paths), &mut s, &mut q, false, now);
+            if attempt == 3 {
+                break;
+            }
+            if attempt == 0 {
+                q.changed(other.clone());
+            }
+            if attempt < 2 {
+                let mut sibling = ScopedPass::default();
+                let paths = q.take_ready(now, &mut sibling);
+                assert_eq!(paths, [other.clone()]);
+                finish(sibling, &job(paths), &mut s, &mut q, true, now);
+                assert!(s.queued && s.stale);
+            }
+            now += Duration::from_millis(250 << attempt);
+            assert!(!q.ready(now - Duration::from_nanos(1)));
+            assert!(q.ready(now));
+        }
+        assert_eq!(s.generation, 2);
+        assert_eq!(s.parked, ["docs/a.md"]);
+        assert!(!q.ready(now + Duration::from_secs(60)));
+        q.changed(path.clone());
+        let mut pass = ScopedPass::default();
+        let paths = q.take_ready(now, &mut pass);
+        assert_eq!(paths, [path.clone()]);
+        assert!(pass.attempts.is_empty());
+        assert_eq!(s.parked, ["docs/a.md"]);
+        failed_chunk(&mut pass, &paths, vec![gap(&path, CAP)]);
+        q.changed(path.clone());
+        finish(pass, &job(paths), &mut s, &mut q, false, now);
+        assert!(q.ready(now), "the in-flight change must remain eligible");
+        assert!(s.queued);
+        assert!(s.stale);
+        assert_eq!(s.parked, ["docs/a.md"]);
+        assert_eq!(s.parked_total, 1);
+        assert_eq!(s.generation, 2);
+
+        let mut recovery = ScopedPass::default();
+        let paths = q.take_ready(now, &mut recovery);
+        assert_eq!(paths, [path]);
+        assert!(recovery.attempts.is_empty());
+        assert!(s.has_parked(), "dispatch alone cannot establish recovery");
+        finish(recovery, &job(paths), &mut s, &mut q, true, now);
+        assert!(!s.has_parked());
+        assert_eq!(s.generation, 3);
+        assert!(!s.stale);
+        assert!(!s.queued);
+        assert!(q.paths.is_empty());
+    }
+
+    #[test]
+    fn newer_change_preserves_first_failure_without_inheriting_a_timer() {
+        let now = Instant::now();
+        let path = PathBuf::from("docs/new.md");
+        for reason in [CAP, RACE] {
+            let mut s = RootStatus {
+                watching: true,
+                ..Default::default()
+            };
+            let mut q = Pending::default();
+            q.changed(path.clone());
+            let mut pass = ScopedPass::default();
+            let paths = q.take_ready(now, &mut pass);
+            failed_chunk(&mut pass, &paths, vec![gap(&path, reason)]);
+            q.changed(path.clone());
+            finish(pass, &job(paths), &mut s, &mut q, false, now);
+
+            assert!(q.ready(now), "new input delayed after {reason}");
+            if reason == CAP {
+                assert_eq!(s.parked, ["docs/new.md"]);
+            } else {
+                assert!(!s.has_parked());
+            }
+            let mut fresh = ScopedPass::default();
+            let paths = q.take_ready(now, &mut fresh);
+            assert_eq!(paths, [path.clone()]);
+            assert!(fresh.attempts.is_empty());
+            finish(fresh, &job(paths), &mut s, &mut q, true, now);
+            assert_eq!(s.generation, 1);
+            assert!(!s.has_parked());
+            assert!(!s.stale);
+            assert!(q.paths.is_empty());
+        }
+    }
+
+    #[test]
+    fn eligible_neighbor_advances_before_retry_and_priority_is_unchanged() {
+        let roots = ["a", "b"].map(|id| Root {
+            id: id.into(),
+            path: PathBuf::from(id),
+        });
+        let mut queues = HashMap::from([
+            ("a".to_string(), Pending::default()),
+            ("b".to_string(), Pending::default()),
+        ]);
+        let mut next = 0;
+        let now = Instant::now();
+        let mut a = RootStatus::default();
+        let mut b = RootStatus {
+            watching: true,
+            ..Default::default()
+        };
+        let path = PathBuf::from("a/f.md");
+        let mut pass = ScopedPass::default();
+        failed_chunk(
+            &mut pass,
+            std::slice::from_ref(&path),
+            vec![gap(&path, RACE)],
+        );
+        let mut first = job(vec![path]);
+        first.root = "a".into();
+        finish(
+            pass,
+            &first,
+            &mut a,
+            queues.get_mut("a").unwrap(),
+            false,
+            now,
+        );
+        queues
+            .get_mut("b")
+            .unwrap()
+            .changed(PathBuf::from("b/f.md"));
+        let empty = HashSet::new();
+        let repairs = HashSet::from(["a".to_string()]);
+        let initial = HashSet::from(["b".to_string()]);
+        for (start, repair, expected) in [
+            (&initial, &repairs, "b"),
+            (&empty, &repairs, "a"),
+            (&empty, &empty, "b"),
+        ] {
+            assert_eq!(
+                select_next_root(&roots, &mut next, start, repair, &queues, now).as_deref(),
+                Some(expected)
+            );
+        }
+        let queue = queues.get_mut("b").unwrap();
+        let mut sibling = ScopedPass::default();
+        let mut second = job(queue.take_ready(now, &mut sibling));
+        second.root = "b".into();
+        assert_eq!(second.paths, [PathBuf::from("b/f.md")]);
+        finish(sibling, &second, &mut b, queue, true, now);
+        assert_eq!((a.generation, b.generation), (0, 1));
+        assert!(a.queued && a.stale && !b.stale);
+        assert_eq!(
+            select_next_root(&roots, &mut next, &empty, &empty, &queues, now),
+            None
+        );
+    }
+
+    #[test]
+    fn ticket_failures_only_cover_unfinished_inputs_in_that_chunk() {
+        let path = PathBuf::from("a.md");
+        let big = PathBuf::from("big.md");
+        let alias = PathBuf::from("alias.md");
+        let now = Instant::now();
+        for (typed, code, delay) in [
+            (Some(FailureClass::Deferred), 1, 15000),
+            (Some(FailureClass::Permanent), 1, 0),
+            (None, 75, 500),
+            (None, 130, 500),
+            (None, 2, 0),
+        ] {
+            let mut q = Pending::default();
+            let mut s = RootStatus::default();
+            let mut pass = ScopedPass::default();
+            pass.attempts.insert("a.md".into(), 1);
+            let j = job(vec![big.clone(), alias.clone(), path.clone()]);
+            pass.begin_chunk(j.paths.clone());
+            pass.observe(&gap(&big, CAP));
+            pass.observe(&gap(&alias, "hardlink alias of a.md; content deduplicated"));
+            if let Some(class) = typed {
+                pass.observe(&Event::Failed {
+                    root: "r".into(),
+                    class,
+                    code: "ticket".into(),
+                });
+            }
+            pass.end_chunk(Some(gap_class(&classify_chunk_exit(Some(code), "exit"))));
+            finish(pass, &j, &mut s, &mut q, false, now);
+            assert!(s.parked.contains(&"big.md".to_owned()));
+            assert!(!s.parked.contains(&"alias.md".to_owned()));
+            if delay == 0 {
+                assert_eq!(s.parked_total, 2);
+                assert!(q.paths.is_empty());
+            } else {
+                let deadline = now + Duration::from_millis(delay);
+                assert!(!q.ready(deadline - Duration::from_nanos(1)));
+                let mut retry = ScopedPass::default();
+                assert_eq!(q.take_ready(deadline, &mut retry), [path.clone()]);
+                assert_eq!(retry.attempts["a.md"], if typed.is_some() { 1 } else { 2 });
+            }
+        }
+    }
+
+    #[test]
+    fn child_scopes_survive_display_truncation_and_unknown_targets_cannot_expand_them() {
+        let parent = PathBuf::from("docs");
+        let long = parent.join(format!("{}.md", "q".repeat(1100)));
+        let race = parent.join("race.md");
+        let now = Instant::now();
+        let mut s = RootStatus::default();
+        let mut q = Pending::default();
+        let mut pass = ScopedPass::default();
+        for n in 0..257 {
+            let path = parent.join(format!("{n}.md"));
+            bounded_push(&mut s.gaps, format!("{n}: {CAP}"));
+            failed_chunk(
+                &mut pass,
+                std::slice::from_ref(&path),
+                vec![gap(&path, CAP)],
+            );
+        }
+        failed_chunk(
+            &mut pass,
+            &[long.clone(), race.clone()],
+            vec![
+                gap(&long, CAP),
+                gap(&race, "batch byte budget deferred; retry required"),
+                gap(Path::new("../foreign.md"), RACE),
+            ],
+        );
+        finish(pass, &job(vec![parent]), &mut s, &mut q, false, now);
+        assert_eq!(s.parked.len(), 256);
+        assert_eq!(s.parked_total, 258);
+        assert!(s
+            .parked_paths
+            .contains_key(&path_spelling::normalized(&long)));
+        assert!(s.coverage_debt);
+        assert_eq!(
+            q.take_ready(now + Duration::from_millis(250), &mut ScopedPass::default()),
+            [race]
+        );
+        assert!(q.paths.is_empty());
+    }
+
+    #[test]
+    fn deletion_stop_overflow_and_repairs_do_not_spawn_unbounded_work() {
+        let mut s = RootStatus::default();
+        let mut q = Pending::default();
+        let now = Instant::now();
+        let path = PathBuf::from("gone.md");
+        let mut j = job(vec![path.clone()]);
+        for stopped in [false, true] {
+            let mut pass = ScopedPass::default();
+            failed_chunk(&mut pass, &j.paths, vec![gap(&path, RACE)]);
+            let mut deleted = HashSet::new();
+            if !stopped {
+                settle_deleted_parked(&mut s, &["gone.md".into()], &mut deleted);
+            }
+            pass.finish(&j, &mut s, &mut q, &deleted, false, false, stopped, now);
+            assert!(!s.has_parked() && !s.queued);
+        }
+        let mut pass = ScopedPass::default();
+        pass.bytes = MAX_PARKED_BYTES;
+        pass.fail(path, FailureClass::Transient);
+        finish(pass, &j, &mut s, &mut q, false, now);
+        assert!(s.coverage_debt && !s.queued);
+        j.reconcile = true;
+        for full in [false, true] {
+            j.full = full;
+            finish(ScopedPass::default(), &j, &mut s, &mut q, false, now);
+            assert!(s.coverage_debt && s.stale && !s.queued);
+        }
+        settle_reconcile_coverage(&mut s, false);
+        finish(ScopedPass::default(), &j, &mut s, &mut q, true, now);
+        assert!(!s.coverage_debt);
+        assert_eq!(s.generation, 1);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3067,30 +3769,30 @@ mod tests {
         let mut next = 0usize;
         let initial = HashSet::new();
         let reconcile = HashSet::new();
-        let mut pending: HashMap<String, HashSet<PathBuf>> = HashMap::new();
-        pending
-            .entry("r1".into())
-            .or_default()
-            .insert(PathBuf::from(concat!("X", ":/r1/a.md")));
-        pending
-            .entry("r2".into())
-            .or_default()
-            .insert(PathBuf::from(concat!("X", ":/r2/b.md")));
-        let mut retry_after = HashMap::new();
+        let mut pending = HashMap::new();
+        for r in &roots {
+            let mut queue = Pending::default();
+            queue.changed(r.path.join("a.md"));
+            pending.insert(r.id.clone(), queue);
+        }
         let now = Instant::now();
         // Round-robin rotates between r1 and r2
         assert_eq!(
-            select_next_root(&roots, &mut next, &initial, &reconcile, &pending, &retry_after, now),
+            select_next_root(&roots, &mut next, &initial, &reconcile, &pending, now),
             Some("r1".into())
         );
         assert_eq!(
-            select_next_root(&roots, &mut next, &initial, &reconcile, &pending, &retry_after, now),
+            select_next_root(&roots, &mut next, &initial, &reconcile, &pending, now),
             Some("r2".into())
         );
-        // Backoff on r1 skips r1 until retry_after elapses
-        retry_after.insert("r1".into(), (now + Duration::from_secs(10), 1));
+        // Backoff on r1 skips r1 until its path is eligible.
+        let q = pending.get_mut("r1").unwrap();
+        q.paths.values_mut().next().unwrap().1 = Schedule::Retry {
+            due: now + Duration::from_secs(10),
+            attempts: 1,
+        };
         assert_eq!(
-            select_next_root(&roots, &mut next, &initial, &reconcile, &pending, &retry_after, now),
+            select_next_root(&roots, &mut next, &initial, &reconcile, &pending, now),
             Some("r2".into())
         );
     }
