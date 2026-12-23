@@ -1533,6 +1533,41 @@ impl KnownInstances {
     }
 }
 
+#[derive(Default)]
+struct KnownInstancePass {
+    seen: HashSet<String>,
+    refused: bool,
+}
+
+impl KnownInstancePass {
+    fn observe(&mut self, known: &mut KnownInstances, root: &str, path: &Path) -> bool {
+        self.seen.insert(policy::normalized(path));
+        let accepted = known.insert(root, path.to_owned()).is_ok();
+        self.refused |= !accepted;
+        accepted
+    }
+
+    fn finish(
+        &self,
+        known: &mut KnownInstances,
+        job: &Job,
+        complete: bool,
+        current_epoch: u64,
+        other_admission_failed: bool,
+        worker_failure: Option<FailureClass>,
+    ) -> bool {
+        let authoritative = complete && job.epoch == current_epoch && !other_admission_failed;
+        let job_ok = authoritative && !self.refused;
+        // A complete pass blocked only by the known-instance bound can reclaim
+        // absent membership. It still owes the refused units, so the engine
+        // sweep and freshness wait for a successful pass.
+        if job.reconcile && authoritative && (!self.refused || worker_failure.is_none()) {
+            known.prune_unseen(&job.root, &self.seen);
+        }
+        job_ok
+    }
+}
+
 fn is_transient_gap(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
     if lower.contains("budget deferred") {
@@ -1778,14 +1813,14 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
     let mut next_root_idx: usize = 0;
     let mut in_flight: Option<Job> = None;
     let mut seen = HashSet::new();
-    let mut seen_instances: HashSet<String> = HashSet::new();
+    let mut instance_pass = KnownInstancePass::default();
     let mut deleted_in_job: HashSet<String> = HashSet::new();
     // Metadata-only entries the in-flight reconcile has not yet re-observed.
     let mut metadata_prior: Vec<MetadataOnly> = Vec::new();
     // Whether the in-flight job could not list a metadata-only entry.
     let mut metadata_refused = false;
     let mut job_failure_class: Option<FailureClass> = None;
-    let mut admission_failed = false;
+    let mut other_admission_failed = false;
     let mut dirty = false;
     let mut last_publish = Instant::now();
     let mut full_remaining = FULL_CAP;
@@ -1896,10 +1931,11 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             dirty = true;
                         }
                         seen.clear();
-                        seen_instances.clear();
+                        instance_pass.seen.clear();
+                        instance_pass.refused = false;
                         deleted_in_job.clear();
                         job_failure_class = None;
-                        admission_failed = false;
+                        other_admission_failed = false;
                         statuses.get_mut(&j.root).unwrap().gaps.clear();
                         statuses.get_mut(&j.root).unwrap().bytes_read = 0;
                         statuses.get_mut(&j.root).unwrap().logical_bytes_incomplete = false;
@@ -1918,9 +1954,7 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                         Event::Upsert { record } => {
                             if record.kind == "ledger" && !record.instance.is_empty() {
                                 let path = PathBuf::from(&record.instance);
-                                seen_instances.insert(policy::normalized(&path));
-                                if known_instances.insert(&root, path.clone()).is_err() {
-                                    admission_failed = true;
+                                if !instance_pass.observe(&mut known_instances, &root, &path) {
                                     bounded_push(
                                         &mut statuses.get_mut(&root).unwrap().gaps,
                                         "known instance metadata bound".into(),
@@ -1934,7 +1968,7 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             }
                             seen.insert(record.source_id.clone());
                             if windows::memory() > c.process_memory_bytes {
-                                admission_failed = true;
+                                other_admission_failed = true;
                                 bounded_push(
                                     &mut statuses.get_mut(&root).unwrap().gaps,
                                     "process RAM guard; admission stopped".into(),
@@ -1943,7 +1977,7 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                                 match upsert_visible(&mut engine, record, epoch, epochs[&root]) {
                                     Ok(changed) => dirty |= changed,
                                     Err(e) => {
-                                        admission_failed = true;
+                                        other_admission_failed = true;
                                         bounded_push(
                                             &mut statuses.get_mut(&root).unwrap().gaps,
                                             e.to_string(),
@@ -2189,7 +2223,14 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             s.collector_peak_commit_bytes.max(u.peak_commit_bytes);
                     }
                     Worker::End(j, complete) => {
-                        let complete = complete && j.epoch == epochs[&j.root];
+                        let job_ok = instance_pass.finish(
+                            &mut known_instances,
+                            &j,
+                            complete,
+                            epochs[&j.root],
+                            other_admission_failed,
+                            job_failure_class,
+                        );
                         if j.full {
                             full_remaining = full_remaining.saturating_sub(
                                 statuses[&j.root]
@@ -2198,15 +2239,7 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             );
                         }
                         if j.reconcile {
-                            if complete && !admission_failed {
-                                known_instances.prune_unseen(&j.root, &seen_instances);
-                            }
-                            let remove = unseen_sources(
-                                &engine,
-                                &j.root,
-                                &seen,
-                                complete && !admission_failed,
-                            );
+                            let remove = unseen_sources(&engine, &j.root, &seen, job_ok);
                             for id in remove {
                                 engine.delete(&id, "index");
                                 dirty = true;
@@ -2218,7 +2251,6 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             last_publish = Instant::now();
                         }
                         let s = statuses.get_mut(&j.root).unwrap();
-                        let job_ok = complete && !admission_failed;
                         if j.reconcile && !job_ok {
                             restore_unrefreshed_metadata(s, std::mem::take(&mut metadata_prior));
                         }
@@ -2268,8 +2300,7 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                         let queued = pending.get(&j.root).is_some_and(|p| !p.is_empty())
                             || reconcile.contains(&j.root);
                         s.queued = queued;
-                        s.stale = !complete
-                            || admission_failed
+                        s.stale = !job_ok
                             || queued
                             || !s.gaps.is_empty()
                             || s.has_parked()
@@ -2818,6 +2849,195 @@ mod tests {
         assert_eq!(ki.total_count, 0);
         assert_eq!(ki.total_bytes, 0);
     }
+    #[test]
+    fn known_instance_replay_excludes_deleted_members_at_escalation_boundary() {
+        let mut known = KnownInstances::default();
+        let survivors: HashSet<_> = (0..4096)
+            .map(|n| PathBuf::from(format!("root/live/{n}/instance.json")))
+            .collect();
+        for survivor in &survivors {
+            assert_eq!(known.insert("root", survivor.clone()), Ok(true));
+        }
+        let dead_instance = PathBuf::from("root/removed/instance.json");
+        let dead_child = PathBuf::from("root/removed-tree/nested/instance.json");
+        let unrelated = PathBuf::from("unrelated/instance.json");
+        assert_eq!(known.insert("root", dead_instance.clone()), Ok(true));
+        assert_eq!(known.insert("root", dead_child.clone()), Ok(true));
+        assert_eq!(known.insert("other", unrelated.clone()), Ok(true));
+        assert!(known.get("root").unwrap().len() > 4096);
+
+        known.prune_instance("root", &dead_instance);
+        known.prune_within("root", Path::new("root/removed-tree"));
+        let mut replay = HashSet::new();
+        replay.extend(known.get("root").unwrap().iter().cloned());
+        assert_eq!(replay, survivors);
+        assert_eq!(replay.len(), 4096);
+        assert_eq!(known.get("other"), Some(&HashSet::from([unrelated])));
+        let event = PathBuf::from("root/changed.md");
+        assert!(replay.len() + 1 > 4096);
+        assert!(replay.insert(event.clone()));
+        assert!(replay.remove(&event));
+        assert_eq!(replay, survivors);
+        assert!(!replay.contains(&dead_instance));
+        assert!(!replay.contains(&dead_child));
+    }
+
+    fn check_known_membership(known: &KnownInstances, root: &str, paths: &[&PathBuf]) {
+        let expected = paths.iter().map(|path| (*path).clone()).collect();
+        assert_eq!(known.get(root), Some(&expected));
+        let entries = known.by_root.values().flatten();
+        assert_eq!(known.total_count, entries.clone().count());
+        assert_eq!(
+            known.total_bytes,
+            entries.map(|path| path.as_os_str().len() * 2 + 64).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn complete_root_pass_reclaims_replacement_capacity_at_both_bounds() {
+        const BYTE_CAP: usize = 64 * MIB as usize;
+        for (capacity, path_len) in [(MAX_RECORDS, 32), (BYTE_CAP / 1024, 480)] {
+            for replacement_first in [true, false] {
+                let instance = |n: usize| {
+                    let name = format!("{n:06}");
+                    let padding = "x".repeat(path_len - name.len());
+                    PathBuf::from(format!("{name}{padding}"))
+                };
+                let mut known = KnownInstances::default();
+                let [absent, survivor, replacement] = [instance(0), instance(1), instance(2)];
+                assert_eq!(known.insert("repair", absent.clone()), Ok(true));
+                assert_eq!(known.insert("repair", survivor.clone()), Ok(true));
+                for n in 3..=capacity {
+                    assert_eq!(known.insert("other", instance(n)), Ok(true));
+                }
+                let other = known.get("other").unwrap().clone();
+                let full_totals = (known.total_count, known.total_bytes);
+                assert_eq!(full_totals, (capacity, capacity * (path_len * 2 + 64)));
+
+                let job = Job {
+                    root: "repair".into(),
+                    epoch: 7,
+                    full: false,
+                    reconcile: true,
+                    paths: vec![],
+                    byte_cap: MIB,
+                };
+                let mut status = RootStatus::default();
+                let mut pass = KnownInstancePass::default();
+                let mut engine = Engine::new(MIB).unwrap();
+                let document = |root: &str, id: &str| Record {
+                    source_id: id.into(),
+                    kind: "document".into(),
+                    root: root.into(),
+                    locator: Locator::Document {
+                        path: format!("{id}.md"),
+                        line: 1,
+                        aliases: vec![],
+                    },
+                    revision: "1".into(),
+                    view: "index".into(),
+                    text: "body".into(),
+                    source: String::new(),
+                    instance: String::new(),
+                    supersedes: vec![],
+                };
+                engine.upsert(document(&job.root, "old-repair-record")).unwrap();
+                engine.upsert(document("other", "other-record")).unwrap();
+                let replacement_record = Record {
+                    kind: "ledger".into(),
+                    locator: Locator::Ledger {
+                        ledger: "ledger.json".into(),
+                        seq: 1,
+                        entry_id: "replacement".into(),
+                    },
+                    instance: replacement.to_string_lossy().into_owned(),
+                    ..document(&job.root, "replacement")
+                };
+                assert!(!upsert_visible(
+                    &mut engine, replacement_record.clone(), job.epoch, job.epoch + 1
+                ).unwrap());
+
+                let observe = |known: &mut KnownInstances, pass: &mut KnownInstancePass, fits| {
+                    if replacement_first {
+                        assert_eq!(pass.observe(known, &job.root, &replacement), fits);
+                    }
+                    assert!(pass.observe(known, &job.root, &survivor));
+                    assert!(pass.observe(known, &job.root, &survivor));
+                    if !replacement_first {
+                        assert_eq!(pass.observe(known, &job.root, &replacement), fits);
+                    }
+                };
+                observe(&mut known, &mut pass, false);
+                let mut scoped = job.clone();
+                scoped.reconcile = false;
+                assert!(!pass.finish(&mut known, &scoped, true, job.epoch, false, None));
+                assert!(!pass.finish(&mut known, &job, false, job.epoch, false, None));
+                assert!(!pass.finish(&mut known, &job, true, job.epoch + 1, false, None));
+                assert!(!pass.finish(&mut known, &job, true, job.epoch, true, None));
+                assert!(!pass.finish(
+                    &mut known, &job, true, job.epoch, false, Some(FailureClass::Transient)
+                ));
+                check_known_membership(&known, &job.root, &[&absent, &survivor]);
+
+                let job_ok = pass.finish(&mut known, &job, true, job.epoch, false, None);
+                assert!(!job_ok);
+                let seen = HashSet::from([replacement_record.source_id.clone()]);
+                assert!(unseen_sources(&engine, &job.root, &seen, job_ok).is_empty());
+                assert!(matches!(
+                    end_disposition(job_ok, job.reconcile, None, 0),
+                    EndDisposition::DoneWithCoverageDebt
+                ));
+                status.coverage_debt = true;
+                check_known_membership(&known, &job.root, &[&survivor]);
+                assert_eq!(known.get("other"), Some(&other));
+                assert_eq!(
+                    (known.total_count, known.total_bytes),
+                    (full_totals.0 - 1, full_totals.1 - KnownInstances::entry_bytes(&absent))
+                );
+                let reused = instance(capacity + 1);
+                assert_eq!(known.insert("other", reused.clone()), Ok(true));
+                assert_eq!((known.total_count, known.total_bytes), full_totals);
+                known.prune_instance("other", &reused);
+                assert_eq!(known.get("other"), Some(&other));
+
+                for _ in 0..2 {
+                    let mut pass = KnownInstancePass::default();
+                    observe(&mut known, &mut pass, true);
+                    assert!(upsert_visible(
+                        &mut engine, replacement_record.clone(), job.epoch, job.epoch
+                    ).unwrap());
+                    let job_ok = pass.finish(&mut known, &job, true, job.epoch, false, None);
+                    assert!(job_ok);
+                    for id in unseen_sources(&engine, &job.root, &seen, job_ok) {
+                        engine.delete(&id, "index");
+                    }
+                    let visible: HashSet<_> =
+                        engine.records.values().map(|record| record.source_id.as_str()).collect();
+                    assert_eq!(visible, HashSet::from(["replacement", "other-record"]));
+                    settle_reconcile_coverage(&mut status, false);
+                    assert!(!status.coverage_debt);
+                    check_known_membership(&known, &job.root, &[&replacement, &survivor]);
+                    assert_eq!(known.get("other"), Some(&other));
+                    assert_eq!((known.total_count, known.total_bytes), full_totals);
+                }
+
+                // Every old member is genuinely live. An additional path stays
+                // refused at the same bound and no retry is scheduled here.
+                let mut pass = KnownInstancePass::default();
+                observe(&mut known, &mut pass, true);
+                assert!(!pass.observe(&mut known, &job.root, &absent));
+                let job_ok = pass.finish(&mut known, &job, true, job.epoch, false, None);
+                assert!(matches!(
+                    end_disposition(job_ok, job.reconcile, None, 0),
+                    EndDisposition::DoneWithCoverageDebt
+                ));
+                check_known_membership(&known, &job.root, &[&replacement, &survivor]);
+                assert_eq!(known.get("other"), Some(&other));
+                assert_eq!((known.total_count, known.total_bytes), full_totals);
+            }
+        }
+    }
+
     #[test]
     fn gap_classification_and_root_rotation_prevent_hot_retry_starvation() {
         assert!(is_transient_gap("ledger/instance rewritten during view; retry"));
