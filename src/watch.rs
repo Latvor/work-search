@@ -90,6 +90,8 @@ impl Carry {
     fn add(&mut self, paths: Vec<PathBuf>) -> bool {
         self.paths.extend(paths);
         if self.paths.len() > self.max {
+            #[cfg(all(test, windows))]
+            probe::note(|c| c.drops += self.paths.len());
             self.paths.clear();
             return false;
         }
@@ -106,15 +108,68 @@ impl Carry {
             overflow: false,
         };
         match tx.try_send(change) {
-            Ok(()) => true,
-            Err(std::sync::mpsc::TrySendError::Full(change)) => {
-                self.paths.extend(change.paths);
+            Ok(()) => {
+                #[cfg(all(test, windows))]
+                probe::note(|c| {
+                    c.sent += 1;
+                    c.retained = 0;
+                });
                 true
             }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
+            Err(std::sync::mpsc::TrySendError::Full(change)) => {
+                self.paths.extend(change.paths);
+                #[cfg(all(test, windows))]
+                probe::note(|c| {
+                    c.full += 1;
+                    c.retained = self.paths.len();
+                });
+                true
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                #[cfg(all(test, windows))]
+                probe::note(|c| c.disconnected += 1);
+                false
+            }
         }
     }
 }
+// Each fixture binds only its own producer threads. No receiver is sampled.
+#[cfg(all(test, windows))]
+pub(crate) mod probe {
+    use std::{
+        cell::RefCell,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Counts {
+        pub armed: usize,
+        pub sent: usize,
+        pub full: usize,
+        pub retained: usize,
+        pub drops: usize,
+        pub disconnected: usize,
+        pub failed: usize,
+        pub empty: usize,
+        pub decode: usize,
+        pub unavailable: usize,
+    }
+
+    pub type Log = Arc<Mutex<Counts>>;
+    thread_local! {
+        pub static ROOTS: RefCell<Vec<(String, Log)>> = const { RefCell::new(Vec::new()) };
+        pub(super) static LOCAL: RefCell<Option<Log>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn note(f: impl FnOnce(&mut Counts)) {
+        LOCAL.with_borrow(|log| {
+            if let Some(log) = log {
+                f(&mut log.lock().unwrap());
+            }
+        });
+    }
+}
+
 /// Watch one root. `keep` is the lexical exclusion policy, applied before a batch
 /// takes channel capacity so excluded churn cannot cause loss.
 pub fn start<F>(root: &Root, tx: SyncSender<Change>, stop: Arc<AtomicBool>, keep: F) -> Result<Watch>
@@ -166,7 +221,13 @@ where
     let root = root.clone();
     let lost = Arc::new(AtomicBool::new(false));
     let signal = lost.clone();
+    #[cfg(all(test, windows))]
+    let log = probe::ROOTS.with_borrow(|roots| {
+        roots.iter().find(|(id, _)| id == &root.id).map(|(_, log)| log.clone())
+    });
     let thread = std::thread::spawn(move || {
+        #[cfg(all(test, windows))]
+        probe::LOCAL.set(log);
         let h = handle as Handle;
         let event = event_handle as Handle;
         let mut buffer = vec![0u32; 8192];
@@ -181,6 +242,8 @@ where
             if crate::file_identity::dir_identity(&root.path).ok().as_deref()
                 != Some(watched_id.as_str())
             {
+                #[cfg(test)]
+                probe::note(|c| c.unavailable += 1);
                 signal.store(true, Ordering::Relaxed);
                 break;
             }
@@ -199,9 +262,13 @@ where
                 )
             };
             if ok == 0 {
+                #[cfg(test)]
+                probe::note(|c| c.unavailable += 1);
                 signal.store(true, Ordering::Relaxed);
                 break;
             }
+            #[cfg(all(test, windows))]
+            probe::note(|c| c.armed += 1);
             let mut replaced = false;
             let mut ticks = 0u32;
             loop {
@@ -223,6 +290,8 @@ where
                 {
                     unsafe { CancelIoEx(h, &ov) };
                     signal.store(true, Ordering::Relaxed);
+                    #[cfg(all(test, windows))]
+                    probe::note(|c| c.unavailable += 1);
                     replaced = true;
                     break;
                 }
@@ -242,6 +311,16 @@ where
             match paths {
                 // Kernel buffer overflow or undecodable batch: names were lost.
                 None => {
+                    #[cfg(all(test, windows))]
+                    probe::note(|c| {
+                        if !success {
+                            c.failed += 1;
+                        } else if n == 0 {
+                            c.empty += 1;
+                        } else {
+                            c.decode += 1;
+                        }
+                    });
                     carry.paths.clear();
                     signal.store(true, Ordering::Relaxed);
                 }

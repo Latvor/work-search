@@ -235,7 +235,11 @@ fn run_chunk(
     if !send(tx, Worker::ChunkStart(inputs), stop) {
         return Err("stopped".into());
     }
+    #[cfg(all(test, windows))]
+    let inventory = cursor.is_some();
     let result = collect_chunk(c, job, cursor, tx, stop);
+    #[cfg(all(test, windows))]
+    cross_root::ticket(job, inventory, matches!(&result, Ok((true, _, _, _))));
     let exit = result.as_ref().err().map(|e| gap_class(&e.to_string()));
     send(tx, Worker::ChunkEnd(exit), stop);
     result
@@ -269,6 +273,8 @@ fn collect_chunk(
         }
     }
     let exe = std::env::current_exe()?;
+    #[cfg(all(test, windows))]
+    let exe = cross_root::collector(exe);
     if !policy::control_safe(&path_spelling::cli_path(&exe)) {
         return Err("unsafe executable argv".into());
     }
@@ -1067,6 +1073,8 @@ fn admit_neutral_upsert(
 // Withdraw all collector/public ledger units for a root as soon as a
 // potentially relevant event arrives, before gate/queue/walk failure is possible.
 fn revoke_ledgers(engine: &mut Engine, root: &str) -> bool {
+    #[cfg(all(test, windows))]
+    cross_root::revoking(root);
     let ids: Vec<_> = engine
         .records
         .values()
@@ -2103,7 +2111,15 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
     let (worker_tx, worker_rx) = mpsc::sync_channel(8);
     let worker_c = c.clone();
     let worker_stop = stop.clone();
-    let worker = std::thread::spawn(move || run_worker(worker_c, job_rx, worker_tx, worker_stop));
+    #[cfg(all(test, windows))]
+    let mut trial = cross_root::TRIAL.take();
+    #[cfg(all(test, windows))]
+    let collector = trial.as_ref().map(|t| t.collector.clone());
+    let worker = std::thread::spawn(move || {
+        #[cfg(all(test, windows))]
+        cross_root::COLLECTOR.set(collector);
+        run_worker(worker_c, job_rx, worker_tx, worker_stop)
+    });
     let mut epochs: HashMap<String, u64> = c.roots.iter().map(|r| (r.id.clone(), 0)).collect();
     let mut known_instances = KnownInstances::default();
     let mut hardlink_aliases = HardlinkAliasTracker::default();
@@ -2127,6 +2143,17 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
     let mut full_remaining = FULL_CAP;
     let result = (|| -> Result<()> {
         while !stop.load(Ordering::Relaxed) {
+            #[cfg(all(test, windows))]
+            if let Some(t) = &mut trial {
+                let drained = initial.is_empty()
+                    && in_flight.is_none()
+                    && reconcile.is_empty()
+                    && pending.values().all(|p| p.paths.is_empty())
+                    && !dirty;
+                if t.poll(&mut engine, &statuses, &watches, epochs["b"], drained)? {
+                    break;
+                }
+            }
             for (root, watch, _) in &watches {
                 if !watch.alive() {
                     let s = statuses.get_mut(root).unwrap();
@@ -2138,6 +2165,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                     );
                 }
                 if watch.lost.swap(false, Ordering::Relaxed) {
+                    #[cfg(all(test, windows))]
+                    if let Some(t) = &mut trial {
+                        t.loss(root, "watch lost");
+                    }
                     mark_change(statuses.get_mut(root).unwrap(), true);
                     *epochs.get_mut(root).unwrap() += 1;
                     if revoke_ledgers(&mut engine, root) {
@@ -2181,6 +2212,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                 if !overflow && paths.is_empty() {
                     continue;
                 }
+                #[cfg(all(test, windows))]
+                if let Some(t) = &mut trial {
+                    t.change(&root, &paths, overflow);
+                }
                 mark_change(statuses.get_mut(&root).unwrap(), overflow);
                 let revoke = overflow
                     || paths
@@ -2219,6 +2254,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                     }
                 }
                 if lost || set.paths.len() + paths.len() > MAX_PENDING {
+                    #[cfg(all(test, windows))]
+                    if let Some(t) = &mut trial {
+                        t.loss(&root, "pending overflow or repair");
+                    }
                     set.paths.clear();
                     s.coverage_debt = true;
                     reconcile.insert(root);
@@ -2229,6 +2268,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                 }
             }
             while let Ok(message) = worker_rx.try_recv() {
+                #[cfg(all(test, windows))]
+                if let Some(t) = &mut trial {
+                    t.message(&message, in_flight.as_ref(), &engine);
+                }
                 if let Worker::Event(_, _, event) = &message {
                     if in_flight.as_ref().is_some_and(|j| !j.reconcile) {
                         scoped.observe(event);
@@ -2578,6 +2621,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                             dirty = false;
                             last_publish = Instant::now();
                         }
+                        #[cfg(all(test, windows))]
+                        if let Some(t) = &mut trial {
+                            t.end(&j, job_ok, &engine, &statuses)?;
+                        }
                         let s = statuses.get_mut(&j.root).unwrap();
                         if j.reconcile && !job_ok {
                             restore_unrefreshed_metadata(s, std::mem::take(&mut metadata_prior));
@@ -2636,6 +2683,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                         epoch: epochs[&root],
                     };
                     jobs.send(j.clone())?;
+                    #[cfg(all(test, windows))]
+                    if let Some(t) = &mut trial {
+                        t.dispatch(&j);
+                    }
                     in_flight = Some(j);
                     statuses.get_mut(&root).unwrap().queued = true;
                 }
@@ -2710,6 +2761,459 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
     }
     result
 }
+#[cfg(all(test, windows))]
+mod cross_root {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        sync::Mutex,
+        thread,
+    };
+    use watch::probe::{Counts, Log};
+
+    // Only the thread running this fixture and its own worker opt in.
+    thread_local! {
+        pub(super) static TRIAL: RefCell<Option<Trial>> = const { RefCell::new(None) };
+        pub(super) static COLLECTOR: RefCell<Option<Collector>> = const { RefCell::new(None) };
+        static REVOKES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Collector {
+        exe: PathBuf,
+        tickets: Arc<Mutex<Vec<(bool, bool)>>>,
+    }
+
+    pub(super) fn collector(default: PathBuf) -> PathBuf {
+        COLLECTOR.with_borrow(|c| c.as_ref().map_or(default, |c| c.exe.clone()))
+    }
+
+    pub(super) fn ticket(j: &Job, inventory: bool, success: bool) {
+        if j.root == "b" {
+            COLLECTOR.with_borrow(|c| {
+                if let Some(c) = c {
+                    c.tickets.lock().unwrap().push((inventory, success));
+                }
+            });
+        }
+    }
+
+    pub(super) fn revoking(root: &str) {
+        if root == "b" {
+            REVOKES.set(REVOKES.get() + 1);
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Trace {
+        losses: Vec<&'static str>,
+        changes: usize,
+        dispatched: usize,
+        started: usize,
+        repairs: usize,
+        repairs_started: usize,
+        ledger_gap: bool,
+        chunks: usize,
+        completed: usize,
+        applied: usize,
+        bad_scope: bool,
+        frame: Option<(String, String)>,
+    }
+
+    pub(super) struct Trial {
+        pub(super) collector: Collector,
+        loaded: bool,
+        churn: PathBuf,
+        file: PathBuf,
+        marker: String,
+        a: Log,
+        b: Log,
+        start: Instant,
+        held: Option<Duration>,
+        quiet: Option<Instant>,
+        previous: String,
+        trace: Trace,
+    }
+
+    fn same(paths: &[PathBuf], file: &Path) -> bool {
+        paths.len() == 1 && path_spelling::normalized(&paths[0]) == path_spelling::normalized(file)
+    }
+
+    fn hits(
+        engine: &Engine,
+        status: &HashMap<String, RootStatus>,
+        kind: &str,
+        text: &str,
+    ) -> Result<Value> {
+        let query = json!({"root":"b", "kind":kind, "text":text});
+        Ok(handle_query_request(engine, &query, status)?["hits"].take())
+    }
+
+    fn present(engine: &Engine) -> bool {
+        engine.records.values().any(|r| {
+            r.root == "b"
+                && r.kind == "ledger"
+                && r.source_id == "ledger:witness"
+                && r.revision == "fixed"
+        })
+    }
+
+    fn intact(engine: &Engine, status: &HashMap<String, RootStatus>) -> Result<bool> {
+        let ledger = hits(engine, status, "ledger", "standingprojection")?;
+        Ok(ledger[0]["source_id"] == "ledger:witness"
+            && ledger[0]["revision"] == "fixed"
+            && ledger[0]["locator"]["entry_id"] == "standing"
+            && present(engine))
+    }
+
+    impl Trial {
+        fn counts(&self) -> (Counts, Counts) {
+            (*self.a.lock().unwrap(), *self.b.lock().unwrap())
+        }
+
+        // Called on the sole consumer thread. The watcher threads continue to
+        // send, and no receiver can be drained until this method returns.
+        fn hold(&mut self) -> Result<()> {
+            let since = Instant::now();
+            let deadline = since + Duration::from_secs(12);
+            if self.loaded {
+                let mut n = 0;
+                while self.counts().0.full == 0 && Instant::now() < deadline {
+                    fs::write(&self.churn, format!("permitted edit {n}"))?;
+                    n += 1;
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            thread::sleep(Duration::from_secs(1).saturating_sub(since.elapsed()));
+            let (a, b) = self.counts();
+            if (self.loaded && (a.sent != 64 || a.full == 0 || a.retained == 0))
+                || (!self.loaded && (a.sent != 0 || a.full != 0))
+                || b.sent != 0
+                || b.full != 0
+            {
+                return Err(format!("unproven pressure before B: {a:?} {b:?}").into());
+            }
+            fs::write(&self.file, &self.marker)?;
+            // A single overwrite can produce multiple Windows completions.
+            // Let that burst settle before the scheduler sees the first one.
+            let mut offers = 0;
+            let mut last_offer = Instant::now();
+            while Instant::now() < deadline {
+                let (_, b) = self.counts();
+                let now = b.sent + b.full + b.drops + b.disconnected;
+                if now != offers {
+                    offers = now;
+                    last_offer = Instant::now();
+                }
+                if offers > 0 && last_offer.elapsed() >= Duration::from_millis(250) {
+                    self.held = Some(since.elapsed());
+                    eprintln!(
+                        "loaded={} hold={:?} at B offer {:?}",
+                        self.loaded,
+                        self.held,
+                        self.counts()
+                    );
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(format!("no B offer while held: {:?}", self.counts()).into())
+        }
+
+        pub(super) fn loss(&mut self, root: &str, cause: &'static str) {
+            if root == "b" {
+                self.trace.losses.push(cause);
+            }
+        }
+
+        pub(super) fn change(&mut self, root: &str, paths: &[PathBuf], overflow: bool) {
+            if root == "b" {
+                self.trace.changes += 1;
+                self.trace.bad_scope |= overflow || !same(paths, &self.file);
+            }
+        }
+
+        fn scoped(&self, j: &Job) -> bool {
+            !j.full && !j.reconcile && j.epoch == 0 && same(&j.paths, &self.file)
+        }
+
+        pub(super) fn dispatch(&mut self, j: &Job) {
+            if j.root == "b" && self.held.is_some() {
+                self.trace.dispatched += 1;
+                self.trace.repairs += usize::from(j.reconcile);
+                self.trace.bad_scope |= !self.scoped(j) || self.trace.changes == 0;
+            }
+        }
+
+        pub(super) fn message(&mut self, msg: &Worker, job: Option<&Job>, engine: &Engine) {
+            if self.held.is_none() {
+                return;
+            }
+            self.trace.ledger_gap |= !present(engine);
+            if !job.is_some_and(|j| j.root == "b") {
+                return;
+            }
+            match msg {
+                Worker::Start(j) => {
+                    self.trace.started += 1;
+                    self.trace.repairs_started += usize::from(j.reconcile);
+                    self.trace.bad_scope |= j.root != "b" || !self.scoped(j);
+                }
+                Worker::ChunkStart(paths) => {
+                    self.trace.chunks += 1;
+                    self.trace.bad_scope |= !same(paths, &self.file);
+                }
+                Worker::ChunkEnd(exit) => {
+                    self.trace.completed += 1;
+                    self.trace.bad_scope |= exit.is_some();
+                }
+                Worker::Event(root, epoch, Event::Upsert { record }) => {
+                    self.trace.bad_scope |= root != "b"
+                        || *epoch != 0
+                        || record.root != "b"
+                        || record.kind != "document"
+                        || record.text != self.marker
+                        || self.trace.chunks != 2
+                        || self.trace.completed != 1
+                        || record.revision == self.previous
+                        || self.trace.frame.is_some();
+                    self.trace.frame = Some((record.source_id.clone(), record.revision.clone()));
+                }
+                _ => {}
+            }
+        }
+
+        pub(super) fn end(
+            &mut self,
+            j: &Job,
+            ok: bool,
+            engine: &Engine,
+            statuses: &HashMap<String, RootStatus>,
+        ) -> Result<()> {
+            if self.held.is_none() || j.root != "b" {
+                return Ok(());
+            }
+            let result = hits(engine, statuses, "document", &self.marker)?;
+            let hit = &result[0];
+            if ok
+                && self.scoped(j)
+                && result.as_array().is_some_and(|h| h.len() == 1)
+                && hit["match_type"] == "content"
+                && hit["root"] == "b"
+                && hit["locator"]["path"] == path_spelling::cli_path(&self.file)
+                && self.trace.frame.as_ref().is_some_and(|(id, rev)| {
+                    hit["source_id"] == id.as_str() && hit["revision"] == rev.as_str()
+                })
+            {
+                self.trace.applied += 1;
+            }
+            Ok(())
+        }
+
+        pub(super) fn poll(
+            &mut self,
+            engine: &mut Engine,
+            statuses: &HashMap<String, RootStatus>,
+            watches: &[RootWatch],
+            epoch: u64,
+            drained: bool,
+        ) -> Result<bool> {
+            let (a, b) = self.counts();
+            if self.held.is_some() {
+                self.trace.ledger_gap |= !present(engine);
+            }
+            let healthy = watches.len() == 2 && watches.iter().all(|(_, w, _)| w.alive());
+            let timed_out = self.start.elapsed() > Duration::from_secs(180);
+            let idle = drained
+                && a.armed > 0
+                && b.armed > 0
+                && a.retained == 0
+                && b.retained == 0
+                && watches
+                    .iter()
+                    .all(|(_, w, _)| !w.lost.load(Ordering::Relaxed));
+            if !idle {
+                self.quiet = None;
+            }
+            if healthy
+                && !timed_out
+                && (!idle
+                    || self.quiet.get_or_insert_with(Instant::now).elapsed()
+                        < Duration::from_millis(600))
+            {
+                return Ok(false);
+            }
+            let clean = |c: Counts| {
+                c.drops + c.disconnected + c.failed + c.empty + c.decode + c.unavailable == 0
+            };
+            let ready = healthy
+                && !timed_out
+                && idle
+                && clean(a)
+                && clean(b)
+                && statuses.values().all(|s| {
+                    s.watching && !s.queued && !s.stale && s.overflow == 0 && s.generation > 0
+                })
+                && epoch == 0;
+            let tickets = self.collector.tickets.lock().unwrap().clone();
+            eprintln!("loaded={} elapsed={:?} healthy={healthy} A={a:?} B={b:?} epoch={epoch} revokes={} trace={:?} tickets={tickets:?}",
+                self.loaded, self.start.elapsed(), REVOKES.get(), self.trace);
+            for (root, s) in statuses {
+                eprintln!(
+                    "{root} watching={} overflow={} generation={} queued={} stale={} gate={}",
+                    s.watching, s.overflow, s.generation, s.queued, s.stale, s.gate
+                );
+            }
+            if !ready {
+                return Err("unavailable, contaminated or incomplete trial; inspect both roots".into());
+            }
+            if let Some(duration) = self.held {
+                let t = &self.trace;
+                if duration < Duration::from_secs(1)
+                    || (a.full > 0) != self.loaded
+                    || b.full != 0
+                    || b.sent == 0
+                    || !t.losses.is_empty()
+                    || REVOKES.get() != 0
+                    || !intact(engine, statuses)?
+                    || t.changes == 0
+                    || t.repairs != 0
+                    || t.repairs_started != 0
+                    || t.ledger_gap
+                    || t.bad_scope
+                    || (t.dispatched, t.started, t.chunks, t.completed, t.applied) != (1, 1, 2, 2, 1)
+                    || tickets != [(true, true), (false, true)]
+                    || hits(engine, statuses, "document", &self.marker)?[0]["revision"]
+                        != t.frame.as_ref().unwrap().1
+                {
+                    return Err("B isolation or scoped publication not established".into());
+                }
+                return Ok(true);
+            }
+
+            let old = hits(engine, statuses, "document", "originalbody")?;
+            self.previous = old[0]["revision"]
+                .as_str()
+                .ok_or("initial B document absent")?
+                .into();
+            if old[0]["locator"]["path"] != path_spelling::cli_path(&self.file)
+                || hits(engine, statuses, "document", &self.marker)? != json!([])
+                || a.sent + b.sent + a.full + b.full != 0
+            {
+                return Err("unexpected baseline".into());
+            }
+            let root = self.file.parent().unwrap();
+            engine.upsert(Record {
+                source_id: "ledger:witness".into(),
+                kind: "ledger".into(),
+                root: "b".into(),
+                locator: Locator::Ledger {
+                    ledger: path_spelling::cli_path(&root.join("accounts/ledger.json")),
+                    seq: 1,
+                    entry_id: "standing".into(),
+                },
+                revision: "fixed".into(),
+                view: "index".into(),
+                text: "standingprojection".into(),
+                source: "fixture".into(),
+                instance: path_spelling::cli_path(&root.join("accounts/instance.json")),
+                supersedes: vec![],
+            })?;
+            engine.publish()?;
+            if !intact(engine, statuses)? {
+                return Err("B projection missing before hold".into());
+            }
+            // Initial full collection invokes revoke before the projection exists.
+            REVOKES.set(0);
+            self.quiet = None;
+            self.hold()?;
+            Ok(false)
+        }
+    }
+
+    fn run(loaded: bool, dir: &Path) -> Result<()> {
+        let control = |name: &str| -> Result<PathBuf> {
+            Ok(std::env::var_os(name)
+                .ok_or_else(|| format!("configure {name}"))?
+                .into())
+        };
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::create_dir(&a)?;
+        fs::create_dir(&b)?;
+        let churn = a.join("active.md");
+        let file = b.join("stable.md");
+        fs::write(&churn, "before")?;
+        fs::write(&file, "originalbody")?;
+        let c = policy::validate_config(Config {
+            roots: vec![
+                Root {
+                    id: "a".into(),
+                    path: a,
+                },
+                Root {
+                    id: "b".into(),
+                    path: b,
+                },
+            ],
+            python: control("WORK_SEARCH_TEST_PYTHON")?,
+            runtime: control("WORK_SEARCH_TEST_RUNTIME")?,
+            lineup: control("WORK_SEARCH_TEST_LINEUP")?,
+            metrics: control("WORK_SEARCH_TEST_METRICS")?,
+            _legacy_timeout: None,
+            exclude_paths: vec![],
+            retained_text_bytes: MIB,
+            process_memory_bytes: 512 * MIB,
+        })?;
+        let exe = control("WORK_SEARCH_TEST_CLI")?;
+        if !exe.is_absolute() || !exe.is_file() {
+            return Err("build and supply the matching work-search CLI".into());
+        }
+        REVOKES.set(0);
+        let a = Log::default();
+        let b = Log::default();
+        watch::probe::ROOTS.set(vec![("a".into(), a.clone()), ("b".into(), b.clone())]);
+        TRIAL.set(Some(Trial {
+            collector: Collector {
+                exe,
+                tickets: Default::default(),
+            },
+            loaded,
+            churn,
+            file,
+            a,
+            b,
+            marker: format!("bodymarker{}x{}", std::process::id(), now_ms()),
+            start: Instant::now(),
+            held: None,
+            quiet: None,
+            previous: String::new(),
+            trace: Trace::default(),
+        }));
+        let result = serve(c, dir.join("config"), dir.join("state"));
+        watch::probe::ROOTS.set(Vec::new());
+        result
+    }
+
+    // Requires the matching CLI and real metrics and Lineup executables.
+    // Run explicitly outside a disk ticket so the worker can acquire its own.
+    // Supply METRICS_CONFIG when the runtime is outside the metrics checkout.
+    #[test]
+    #[ignore = "requires admitted live collector tickets and a matching CLI build"]
+    fn cross_root_scoped_publication_under_pressure() {
+        let outcomes = [false, true].map(|loaded| {
+            let dir = test_dir("paired-watch");
+            let result = run(loaded, &dir);
+            fs::remove_dir_all(dir).unwrap();
+            result
+        });
+        assert!(
+            outcomes.iter().all(Result::is_ok),
+            "idle, loaded: {outcomes:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod scoped_retry_tests {
     use super::*;
