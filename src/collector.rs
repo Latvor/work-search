@@ -1170,6 +1170,57 @@ mod tests {
         let _ = fs::remove_dir_all(&outside);
     }
     #[test]
+    fn seen_precedes_a_document_or_a_wire_gap_with_the_same_read_charge() {
+        let root = test_dir("document-wire");
+        let path = root.join("large.md");
+        let id = format!("document:{}", normalized(&path));
+        let config = Config {
+            roots: vec![Root {
+                id: "r".into(),
+                path: root.clone(),
+            }],
+            python: root.clone(),
+            runtime: root.clone(),
+            lineup: root.clone(),
+            _legacy_timeout: None,
+            metrics: root.clone(),
+            exclude_paths: vec![],
+            retained_text_bytes: 8 * MIB,
+            process_memory_bytes: 512 * MIB,
+        };
+
+        // Both bodies fit the read budget. Only the quotes double in size on the wire.
+        let bytes = 6 * MIB;
+        for (unit, fits) in [("a", true), ("\"", false)] {
+            let body = unit.repeat(bytes as usize);
+            fs::write(&path, &body).unwrap();
+            let mut out = Vec::new();
+            let paths = std::slice::from_ref(&path);
+            let read =
+                collect_to_writer(&config, "r", false, paths, bytes, &|| false, &mut out).unwrap();
+            assert_eq!(read, bytes);
+
+            let mut input = out.as_slice();
+            let mut next = || {
+                let line = read_json_line(&mut input, MAX_WIRE).unwrap().unwrap();
+                serde_json::from_slice::<Event>(&line).unwrap()
+            };
+            assert!(matches!(next(), Event::Seen { source_id } if source_id == id));
+            if fits {
+                assert!(matches!(next(), Event::Upsert { record }
+                        if record.source_id == id && record.text == body));
+            } else {
+                assert!(matches!(next(), Event::Gap { path: p, reason }
+                        if p == cli_path(&path) && reason == "encoded wire frame cap exceeded"));
+            }
+            assert!(matches!(next(), Event::Done { root, bytes_read, complete }
+                    if root == "r" && bytes_read == bytes && complete == fits));
+            assert!(input.is_empty());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn escaped_document_exceeding_max_wire_emits_gap_instead_of_oversized_frame() {
         // 2 MiB of ASCII control byte 0x01 expands 6x (`\u0001`) to >12 MiB (> MAX_WIRE 10 MiB).
         let text = "\x01".repeat(2 * 1024 * 1024);
