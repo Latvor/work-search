@@ -361,6 +361,8 @@ impl Engine {
                 continue;
             }
             let stale = status.get(&r.root).map(|s| s.stale).unwrap_or(false);
+            // The filename belongs at the base line, after any content hit on that line.
+            let mut filename_slot = hits.len();
             let mut previous_offset = 0;
             let mut current_line = 0;
             let mut previous_line = None;
@@ -374,6 +376,9 @@ impl Engine {
                     continue;
                 }
                 previous_line = Some(current_line);
+                if current_line == 0 {
+                    filename_slot += 1;
+                }
                 let mut locator = r.locator.clone();
                 if let Locator::Document { line, .. } = &mut locator {
                     *line += current_line;
@@ -388,16 +393,15 @@ impl Engine {
             }
             if filename(r).contains(text) {
                 total += 1;
-                if hits.len() < limit {
-                    hits.push(json!({"source_id":r.source_id,"kind":r.kind,"root":r.root,"locator":r.locator,"revision":r.revision,"view":r.view,"stale":stale,"match_type":"filename"}));
+                if filename_slot < limit {
+                    // A later content line may already occupy the last available slot.
+                    if hits.len() == limit {
+                        hits.pop();
+                    }
+                    hits.insert(filename_slot, json!({"source_id":r.source_id,"kind":r.kind,"root":r.root,"locator":r.locator,"revision":r.revision,"view":r.view,"stale":stale,"match_type":"filename"}));
                 }
             }
         }
-        // Candidates are already traversed in sorted record-key order, emitting distinct
-        // content lines in ascending line order followed by any filename match. Preserving
-        // this canonical (record_key, line, match_type) order guarantees bounded queries
-        // return an exact deterministic prefix of the full match list.
-        hits.truncate(limit);
         Ok(
             json!({"hits":hits,"total":total,"truncated":total>limit,"roots":status.iter().map(|(id,s)|(id,json!({"stale":s.stale,"queued":s.queued,"watching":s.watching,"generation":s.generation,"gap_count":s.gaps.len()}))).collect::<HashMap<_,_>>(),"semantics":"case-sensitive literal substring; filename hits separately labelled"}),
         )
@@ -471,6 +475,47 @@ mod tests {
         );
         e.delete("large-unicode-αβγ", "index");
         assert!(e.fallback.is_empty());
+    }
+    #[test]
+    fn filename_hits_respect_line_order_before_truncation() {
+        let mut engine = Engine::new(MIB).unwrap();
+        engine
+            .upsert(rec("a-needle", "first\nsecond\nneedle"))
+            .unwrap();
+        engine
+            .upsert(rec("b-needle", "needle needle\nneedle"))
+            .unwrap();
+        engine.upsert(rec("c-needle", "unrelated")).unwrap();
+        engine.publish().unwrap();
+
+        let expected = [
+            ("a-needle", 1, "filename"),
+            ("a-needle", 3, "content"),
+            ("b-needle", 1, "content"),
+            ("b-needle", 1, "filename"),
+            ("b-needle", 2, "content"),
+            ("c-needle", 1, "filename"),
+        ];
+        for limit in 1..=expected.len() {
+            let result = engine
+                .query("needle", None, None, "index", limit, &HashMap::new())
+                .unwrap();
+            let hits: Vec<_> = result["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hit| {
+                    (
+                        hit["source_id"].as_str().unwrap(),
+                        hit["locator"]["line"].as_u64().unwrap(),
+                        hit["match_type"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(hits, &expected[..limit], "limit={limit}");
+            assert_eq!(result["total"], expected.len());
+            assert_eq!(result["truncated"], limit < expected.len());
+        }
     }
     #[test]
     fn two_engines_produce_identical_deterministic_prefix_on_truncation() {
