@@ -6,7 +6,7 @@ use tantivy::{
     doc,
     query::{AllQuery, BooleanQuery, Occur, Query, TermQuery},
     schema::{Field, IndexRecordOption, STORED, STRING},
-    Index, IndexReader, IndexWriter, Term,
+    Index, IndexReader, IndexWriter, ReloadPolicy, Term,
 };
 
 const MAX_GRAMS: usize = 65536;
@@ -68,7 +68,10 @@ impl Engine {
         let kind = b.add_text_field("kind", STRING);
         let view = b.add_text_field("view", STRING);
         let index = Index::create_in_ram(b.build());
-        let reader = index.reader()?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
         let writer = index.writer_with_num_threads(1, 15_000_000)?;
         Ok(Self {
             _index: index,
@@ -202,28 +205,82 @@ impl Engine {
         self.metadata_bytes = self.metadata_bytes - previous_metadata + metadata;
         Ok(())
     }
-    pub fn delete(&mut self, id: &str, view: &str) {
-        let k = format!("{view}\u{0}{id}");
-        self.writer.delete_term(Term::from_field_text(self.id, &k));
-        self.fallback.remove(&k);
-        self.published_fallback.remove(&k);
-        self.published_records.remove(&k);
-        if let Some(r) = self.records.remove(&k) {
+    fn remove_working(&mut self, k: &str) {
+        self.writer.delete_term(Term::from_field_text(self.id, k));
+        self.fallback.remove(k);
+        if let Some(r) = self.records.remove(k) {
             self.text_bytes -= r.text.len() as u64;
         }
-        if let Some(g) = self.grams_by_id.remove(&k) {
+        if let Some(g) = self.grams_by_id.remove(k) {
             self.total_grams -= g;
         }
-        if let Some(m) = self.metadata_by_id.remove(&k) {
+        if let Some(m) = self.metadata_by_id.remove(k) {
             self.metadata_bytes -= m;
         }
     }
-    pub fn publish(&mut self) -> Result<()> {
+    pub fn delete(&mut self, id: &str, view: &str) {
+        let k = format!("{view}\u{0}{id}");
+        self.published_fallback.remove(&k);
+        self.published_records.remove(&k);
+        self.remove_working(&k);
+    }
+    fn publish_with<F>(&mut self, reload: F) -> Result<()>
+    where
+        F: FnOnce(&IndexReader) -> Result<()>,
+    {
         self.writer.commit()?;
-        self.reader.reload()?;
+        reload(&self.reader)?;
         self.published_records = self.records.clone();
         self.published_fallback = self.fallback.clone();
         Ok(())
+    }
+    pub fn publish(&mut self) -> Result<()> {
+        self.publish_with(|r| Ok(r.reload()?))
+    }
+    fn upsert_and_publish_with<F>(&mut self, r: Record, reload: F) -> Result<()>
+    where
+        F: FnOnce(&IndexReader) -> Result<()>,
+    {
+        let k = key(&r);
+        let previous = self.records.get(&k).cloned();
+        self.upsert(r)?;
+        if let Err(err) = self.publish_with(reload) {
+            self.remove_working(&k);
+            if let Some(old) = previous {
+                let _ = self.upsert(old);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+    pub fn upsert_and_publish(&mut self, r: Record) -> Result<()> {
+        self.upsert_and_publish_with(r, |reader| Ok(reader.reload()?))
+    }
+    fn delete_and_publish_with<F>(&mut self, id: &str, view: &str, reload: F) -> Result<()>
+    where
+        F: FnOnce(&IndexReader) -> Result<()>,
+    {
+        let k = format!("{view}\u{0}{id}");
+        let prev_working = self.records.get(&k).cloned();
+        let prev_published = self.published_records.get(&k).cloned();
+        let prev_published_fallback = self.published_fallback.contains(&k);
+        self.delete(id, view);
+        if let Err(err) = self.publish_with(reload) {
+            if let Some(old) = prev_working {
+                let _ = self.upsert(old);
+            }
+            if let Some(old_pub) = prev_published {
+                self.published_records.insert(k.clone(), old_pub);
+                if prev_published_fallback {
+                    self.published_fallback.insert(k);
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+    pub fn delete_and_publish(&mut self, id: &str, view: &str) -> Result<()> {
+        self.delete_and_publish_with(id, view, |reader| Ok(reader.reload()?))
     }
     pub fn query(
         &self,
@@ -728,5 +785,127 @@ FALLBACK_MARKER_PRE_PUBLISH
                 first_hits = Some(ids);
             }
         }
+    }
+
+    #[test]
+    fn failed_publish_rolls_back_new_upsert_before_subsequent_publish() {
+        let mut e = Engine::new(8 * MIB).unwrap();
+        let err = e
+            .upsert_and_publish_with(rec("rejected", "rejected neutral phrase"), |_| {
+                Err("simulated reload failure".into())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("simulated reload failure"));
+        assert!(!e.records.contains_key("index\0rejected"));
+        assert_eq!(e.text_bytes, 0);
+        assert_eq!(e.total_grams, 0);
+        assert_eq!(e.metadata_bytes, 0);
+        assert_eq!(
+            e.query("rejected neutral phrase", None, None, "index", 10, &HashMap::new())
+                .unwrap()["total"],
+            0
+        );
+
+        // A later permitted delete of an unrelated absent key publishes cleanly
+        // without promoting the previously rejected upsert.
+        e.delete_and_publish("unrelated-absent", "index").unwrap();
+        assert!(!e.records.contains_key("index\0rejected"));
+        assert_eq!(
+            e.query("rejected neutral phrase", None, None, "index", 10, &HashMap::new())
+                .unwrap()["total"],
+            0
+        );
+
+        // Fallback-sized documents are also rolled back from working and fallback sets.
+        let mut large = String::new();
+        for n in 0..70_000 {
+            large.push('z');
+            large.push(char::from_u32(0x1000 + n / 300).unwrap());
+            large.push(char::from_u32(0x2000 + n % 300).unwrap());
+        }
+        large.push_str("\nREJECTED_FALLBACK_TOKEN\n");
+        assert!(e
+            .upsert_and_publish_with(rec("rejected-fb", &large), |_| {
+                Err("simulated reload failure".into())
+            })
+            .is_err());
+        assert!(e.fallback.is_empty());
+        assert!(!e.records.contains_key("index\0rejected-fb"));
+        e.delete_and_publish("unrelated-absent", "index").unwrap();
+        assert!(e.published_fallback.is_empty());
+        assert_eq!(
+            e.query("REJECTED_FALLBACK_TOKEN", None, None, "index", 10, &HashMap::new())
+                .unwrap()["total"],
+            0
+        );
+    }
+
+    #[test]
+    fn failed_publish_restores_previous_record_on_replacement_and_delete() {
+        let mut e = Engine::new(MIB).unwrap();
+        e.upsert_and_publish(rec("doc-1", "original committed phrase"))
+            .unwrap();
+        let bytes_before = e.text_bytes;
+        let grams_before = e.total_grams;
+        let meta_before = e.metadata_bytes;
+
+        assert!(e
+            .upsert_and_publish_with(rec("doc-1", "rejected replacement phrase"), |_| {
+                Err("simulated reload failure".into())
+            })
+            .is_err());
+        assert_eq!(e.records["index\0doc-1"].text, "original committed phrase");
+        assert_eq!(e.text_bytes, bytes_before);
+        assert_eq!(e.total_grams, grams_before);
+        assert_eq!(e.metadata_bytes, meta_before);
+        assert_eq!(
+            e.query("original committed phrase", None, None, "index", 10, &HashMap::new())
+                .unwrap()["total"],
+            1
+        );
+        assert_eq!(
+            e.query("rejected replacement phrase", None, None, "index", 10, &HashMap::new())
+                .unwrap()["total"],
+            0
+        );
+
+        // Subsequent unrelated publish keeps the original record and hides the rejected replacement.
+        e.delete_and_publish("absent-other", "index").unwrap();
+        assert_eq!(
+            e.query("original committed phrase", None, None, "index", 10, &HashMap::new())
+                .unwrap()["total"],
+            1
+        );
+        assert_eq!(
+            e.query("rejected replacement phrase", None, None, "index", 10, &HashMap::new())
+                .unwrap()["total"],
+            0
+        );
+
+        // A rejected neutral delete restores both published and working state.
+        assert!(e
+            .delete_and_publish_with("doc-1", "index", |_| {
+                Err("simulated reload failure".into())
+            })
+            .is_err());
+        assert_eq!(
+            e.query("original committed phrase", None, None, "index", 10, &HashMap::new())
+                .unwrap()["total"],
+            1
+        );
+        e.publish().unwrap();
+        assert_eq!(
+            e.query("original committed phrase", None, None, "index", 10, &HashMap::new())
+                .unwrap()["total"],
+            1
+        );
+
+        // A succeeding delete removes the record cleanly.
+        e.delete_and_publish("doc-1", "index").unwrap();
+        assert_eq!(
+            e.query("original committed phrase", None, None, "index", 10, &HashMap::new())
+                .unwrap()["total"],
+            0
+        );
     }
 }

@@ -2080,7 +2080,19 @@ fn handle_query_request(
     Ok(res)
 }
 
-pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()> {
+pub fn serve(c: Config, config_path: PathBuf, state_path: PathBuf) -> Result<()> {
+    serve_with_engine(c, config_path, state_path, Engine::new)
+}
+
+fn serve_with_engine<F>(
+    c: Config,
+    _config_path: PathBuf,
+    state_path: PathBuf,
+    build_engine: F,
+) -> Result<()>
+where
+    F: FnOnce(u64) -> Result<Engine>,
+{
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let state = State {
@@ -2089,8 +2101,7 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
         pid: std::process::id(),
         protocol: 1,
     };
-    write_state(&state_path, &state)?;
-    let mut engine = Engine::new(c.retained_text_bytes)?;
+    let mut engine = build_engine(c.retained_text_bytes)?;
     let stop = Arc::new(AtomicBool::new(false));
     let (mut watches, watch_failures) = start_root_watches(&c, &stop, 64);
     let mut statuses: HashMap<String, RootStatus> = HashMap::new();
@@ -2115,11 +2126,20 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
     let mut trial = cross_root::TRIAL.take();
     #[cfg(all(test, windows))]
     let collector = trial.as_ref().map(|t| t.collector.clone());
-    let worker = std::thread::spawn(move || {
+    let worker = match std::thread::Builder::new().spawn(move || {
         #[cfg(all(test, windows))]
         cross_root::COLLECTOR.set(collector);
         run_worker(worker_c, job_rx, worker_tx, worker_stop)
-    });
+    }) {
+        Ok(handle) => handle,
+        Err(e) => {
+            stop.store(true, Ordering::Relaxed);
+            for (_, w, _) in &mut watches {
+                w.join();
+            }
+            return Err(e.into());
+        }
+    };
     let mut epochs: HashMap<String, u64> = c.roots.iter().map(|r| (r.id.clone(), 0)).collect();
     let mut known_instances = KnownInstances::default();
     let mut hardlink_aliases = HardlinkAliasTracker::default();
@@ -2142,6 +2162,9 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
     let mut last_publish = Instant::now();
     let mut full_remaining = FULL_CAP;
     let result = (|| -> Result<()> {
+        // Publish discovery only after listener, RAM index, watches, statuses, and
+        // worker are ready so a startup failure never leaves an unready state file.
+        write_state(&state_path, &state)?;
         while !stop.load(Ordering::Relaxed) {
             #[cfg(all(test, windows))]
             if let Some(t) = &mut trial {
@@ -2715,7 +2738,7 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                                         if windows::memory()>c.process_memory_bytes{
                                             return Err("process memory guard".into());
                                         }
-                                        engine.upsert(record)?;
+                                        engine.upsert_and_publish(record)?;
                                     },
                                     Event::Delete{source_id,view}=>{
                                         if view!="index"{
@@ -2724,11 +2747,10 @@ pub fn serve(c: Config, _config_path: PathBuf, state_path: PathBuf) -> Result<()
                                         if source_id.starts_with("ledger:") || source_id.starts_with("document:") {
                                             return Err("neutral delete cannot remove collector-owned namespaces".into());
                                         }
-                                        engine.delete(&source_id,&view);
+                                        engine.delete_and_publish(&source_id,&view)?;
                                     },
                                     _=>return Err("only upsert/delete are neutral public events".into()),
                                 }
-                                engine.publish()?;
                                 Ok(json!({"accepted":true,"pid":state.pid}))
                             },_=>Err("unknown command".into()),
                         }
@@ -5747,5 +5769,93 @@ mod coverage_identity_and_isolation_tests {
         }
         let _ = fs::remove_dir_all(&a);
         let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn serve_does_not_publish_discovery_when_engine_init_fails() {
+        let dir = test_dir("discovery-engine-fail");
+        let state_path = dir.join("state.json");
+        let config_path = dir.join("config.json");
+        let c = Config {
+            roots: vec![Root {
+                id: "r".into(),
+                path: dir.clone(),
+            }],
+            python: dir.join("unused-python.exe"),
+            runtime: dir.clone(),
+            lineup: dir.join("unused-lineup.cmd"),
+            _legacy_timeout: None,
+            metrics: dir.join("unavailable-metrics.exe"),
+            exclude_paths: vec![],
+            retained_text_bytes: MIB,
+            process_memory_bytes: 512 * MIB,
+        };
+        let err = serve_with_engine(c.clone(), config_path.clone(), state_path.clone(), |_| {
+            Err("simulated engine init failure".into())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated engine init failure"));
+        assert!(!state_path.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        fs::write(&state_path, b"prior-state").unwrap();
+        let err = serve_with_engine(c, config_path, state_path.clone(), |_| {
+            Err("simulated engine init failure".into())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated engine init failure"));
+        assert_eq!(fs::read(&state_path).unwrap(), b"prior-state");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn serve_initializes_engine_before_publishing_discovery() {
+        let dir = test_dir("discovery-after-engine");
+        let state_path = dir.join("state.json");
+        let config_path = dir.join("config.json");
+        let c = Config {
+            roots: vec![Root {
+                id: "r".into(),
+                path: dir.clone(),
+            }],
+            python: dir.join("unused-python.exe"),
+            runtime: dir.clone(),
+            lineup: dir.join("unused-lineup.cmd"),
+            _legacy_timeout: None,
+            metrics: dir.join("unavailable-metrics.exe"),
+            exclude_paths: vec![],
+            retained_text_bytes: MIB,
+            process_memory_bytes: 512 * MIB,
+        };
+        let engine_ran_before_discovery = Arc::new(AtomicBool::new(false));
+        let flag = engine_ran_before_discovery.clone();
+        let server_state = state_path.clone();
+        let server = std::thread::spawn(move || {
+            serve_with_engine(c, config_path, server_state.clone(), move |cap| {
+                assert!(
+                    !server_state.exists(),
+                    "discovery file must not exist before Engine::new runs"
+                );
+                flag.store(true, Ordering::SeqCst);
+                Engine::new(cap)
+            })
+        });
+        loop {
+            if client(&state_path, "status", Value::Null).is_ok() {
+                break;
+            }
+            if server.is_finished() {
+                panic!("daemon startup failed: {:?}", server.join().unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(engine_ran_before_discovery.load(Ordering::SeqCst));
+        assert!(state_path.exists());
+        let stopped = client(&state_path, "stop", Value::Null);
+        let ended = server.join().unwrap();
+        assert!(stopped.is_ok());
+        assert!(ended.is_ok());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
