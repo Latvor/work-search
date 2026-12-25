@@ -347,6 +347,9 @@ impl Engine {
         }
         let mut candidates: Vec<String> = candidate_set.into_iter().collect();
         candidates.sort();
+        // A prefix ending at the first LF cannot overlap itself. Check the suffix
+        // without consuming potential starts on later lines.
+        let (prefix, suffix) = text.split_at(text.find('\n').map_or(text.len(), |i| i + 1));
         for k in candidates {
             if !seen.insert(k.clone()) {
                 continue;
@@ -366,7 +369,10 @@ impl Engine {
             let mut previous_offset = 0;
             let mut current_line = 0;
             let mut previous_line = None;
-            for (offset, _) in r.text.match_indices(text) {
+            for (offset, _) in r.text.match_indices(prefix) {
+                if !suffix.is_empty() && !r.text[offset + prefix.len()..].starts_with(suffix) {
+                    continue;
+                }
                 current_line += r.text[previous_offset..offset]
                     .bytes()
                     .filter(|c| *c == b'\n')
@@ -475,6 +481,34 @@ mod tests {
         );
         e.delete("large-unicode-αβγ", "index");
         assert!(e.fallback.is_empty());
+    }
+    #[test]
+    fn overlapping_multiline_hits_count_each_start_line_before_truncation() {
+        let mut engine = Engine::new(MIB).unwrap();
+        for (body, query, expected) in [
+            ("a\na\na", "a\na", &[1, 2][..]),
+            ("a\na\nab", "a\nab", &[2]),
+            ("α\r\nα\r\nα\r\nα", "α\r\nα\r\nα", &[1, 2]),
+            ("\n\n\n", "\n\n", &[1, 2]),
+            ("aaa\naaa", "aa", &[1, 2]),
+        ] {
+            engine.upsert(rec("doc", body)).unwrap();
+            engine.publish().unwrap();
+            for limit in 1..=expected.len() {
+                let result = engine
+                    .query(query, None, None, "index", limit, &HashMap::new())
+                    .unwrap();
+                let lines: Vec<_> = result["hits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|hit| hit["locator"]["line"].as_u64().unwrap())
+                    .collect();
+                assert_eq!(lines, &expected[..limit], "{query:?} at limit {limit}");
+                assert_eq!(result["total"], expected.len(), "{query:?}");
+                assert_eq!(result["truncated"], limit < expected.len(), "{query:?}");
+            }
+        }
     }
     #[test]
     fn filename_hits_respect_line_order_before_truncation() {
